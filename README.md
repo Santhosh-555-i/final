@@ -1,113 +1,52 @@
-# 📸 EventLens AI — Selfie-Based Event Photo Finder
+# EventLens AI
 
-An AI-powered event photography platform that automatically identifies attendees in event photographs and allows guests to find their personal photos by snapping a single selfie.
+Private event galleries built with [Next.js](frontend/), [FastAPI](backend/app/main.py), Supabase Storage and PostgreSQL with pgvector. The [deployment guide](DEPLOYMENT_GUIDE.md) covers setup, migration and verification.
 
----
+**Status — staging only.** Commercial use excludes Vercel Hobby. Render Free is suitable for a limited preview. The web container provides private galleries and sharing without PyTorch. Run the CPU stack locally for consented indexing and selfie matching. Keep real client data out of staging.
 
-## 🌟 Key Features
+## Local gallery
 
-### 1. 🧠 High-Precision Face Recognition
-- **FaceNet (`InceptionResnetV1` trained on VGGFace2)** deep neural network running directly via PyTorch tensors.
-- Generates calibrated **512-dimensional facial vector embeddings**.
-- Calculates **Cosine Similarity** to match individuals across varying lighting, angles, and facial expressions.
+1. Copy [backend/.env.example](backend/.env.example) to backend/.env. Set an admin email, a unique password of at least 16 characters and an independent random JWT secret of at least 32 characters. Generate each secret separately with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Never commit or paste secrets in chat.
+2. Use Python 3.12 in a fresh virtual environment. From backend run `python -m pip install -r requirements-web.txt` then `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log`.
+3. In frontend run `npm ci` and `npm run dev` using Node 22. Open [the admin page](http://localhost:3000/admin). Alternatively, `docker compose up --build` from the repository root serves both layers on localhost port 3000 using a named local volume.
+4. Create an event with an invitation code and password. Attendees enter both and choose View All Photos without using a camera. A valid event invitation grants the full event gallery. Sharing a link grants bearer access to its selected photos. Keep links private.
 
-### 2. 👥 Automatic Person Discovery & Clustering
-- Automatically clusters identical faces across all event photos into distinct people profiles (**"Person 001"**, **"Person 002"**, etc.).
-- Admin tools to **rename**, **merge**, or **split** person clusters.
-- Per-person photo appearance count and thumbnail preview strips.
+## Architecture and audit
 
-### 3. ⚡ High-Speed Google Drive Import Engine
-- Direct Google CDN streaming (`ThreadPoolExecutor` concurrent pipeline) to import public folders or file links in seconds.
-- Avoids large local file duplication by streaming and optimizing thumbnails.
+Baseline commit 1757abf loaded FaceNet at import, ran a backfill after startup, exposed raw file routes and public Storage objects, and used permissive CORS and public table policies. Password verification previously produced no server-side event authorization. A global RPC and per-match photo lookups risked incorrect results across events. Drive jobs submitted every item at once. The frontend shipped a vulnerable Next.js version and included a designated admin address.
 
-### 4. 🔒 Privacy, Security & Governance
-- **Zero Raw Biometric Storage**: Attendee selfies are processed strictly in-memory during vector extraction and discarded immediately.
-- **Passcode-Protected Events**: Protect event downloads behind an organizer passcode.
-- **GDPR Biometric Erasure**: 1-click option to erase all facial vector embeddings while preserving original photographs.
-- **Security Audit Logs**: Track all admin actions, cluster merges, and downloads.
+- [Auth](backend/app/routers/auth.py) uses separate admin and event claims. Administrator sessions last one hour, attendee sessions 15 minutes. The public directory is empty. A code lookup returns a masked record until unlocked.
+- [Storage](backend/app/storage.py) issues 10-minute signed API tickets. ZIP requests validate each object and never fetch arbitrary submitted URLs. Thumbnails and originals stay private. Revoking a share prevents new tickets. Existing tickets can work until expiry. Refresh the gallery to renew.
+- [Matching](backend/app/database.py) uses the event-scoped RPC and a batched photo lookup. Existing FaceNet 512-dimensional vectors stay in place. The model is loaded on demand with serialized CPU execution. Failed model inference cannot silently substitute a different embedding algorithm.
+- [Drive](backend/app/drive_importer.py) saves private copies. The queue allows four pending or running admin syncs and one worker. Resubmit an interrupted import with the same event and Drive IDs to skip stored items. An edited Drive file with the same ID must be explicitly deleted before reimport. Job progress survives in the database. Automatic worker recovery is pending.
+- [Frontend](frontend/src/lib/api.ts) uploads one compressed image per request, lazy loads QR scanning and pages through galleries. The camera effect stops late streams when the user navigates away.
 
-### 5. 🔗 Secure Temporary Sharing Links (`/my-photos/<token>`)
-- Guests can generate time-limited private sharing links (e.g. 24h, 48h, 7 days) to share their matched photos with family without login or exposing biometric data.
+## Measurements
 
-### 6. 📦 Comprehensive Download Suite
-- **Download All My Photos (.ZIP)** in 1 click.
-- **Download Entire Event Gallery (.ZIP)**.
-- **Multi-Select Checkmark Mode**.
-- **Individual High-Resolution Original Download**.
+Windows x64, Python 3.12, CPU, cached FaceNet VGGFace2 weights, NumPy 1.26.4 and OpenCV 4.11.0.86. One fresh process per revision. [Benchmark](backend/benchmark.py) uses psutil peak working set and a 720 × 720 solid JPEG with a forced crop to exercise inference. This measures compute and allocation, not matching accuracy or Linux container memory.
 
----
+| Measurement | Baseline | Optimization |
+|---|---:|---:|
+| Import time | 7.802 s | 1.876 s |
+| Peak at import | 496.0 MiB | 74.5 MiB |
+| First extraction | 3.617 s | 10.229 s |
+| Two warm extractions | 481 / 483 ms | 732 / 717 ms |
+| Peak through extraction | 700.5 MiB | 686.2 MiB |
 
-## 🚀 Cloud Deployment
+Lazy loading moves work to the first request. Warm extraction regressed in this sample. Both inference peaks exceed the free instance budget. No alternate runtime has passed embedding compatibility testing. An ONNX conversion would need the same preprocessing, alignment, three crops, weights and normalization, plus a consented comparison of cosine scores and false matches before use.
 
-Ready to take EventLens AI live to production? See the step-by-step **[Complete Cloud Deployment Guide](file:///c:/Users/Santhosh/Downloads/stitch_hello_world_project%20%281%29/DEPLOYMENT_GUIDE.md)**:
+## Verification
 
-- **Frontend**: [Vercel](https://vercel.com) (Next.js Global Edge Network)
-- **Backend**: [Render](https://render.com) (1-Click `render.yaml` Blueprint) or [Railway](https://railway.app)
-- **Database & Storage**: [Supabase](https://supabase.com) (`backend/schema.sql`)
-- **Self-Hosted VPS**: Single command `docker compose up -d --build`
+Run the following in separate processes from backend with SQLite and disposable credentials. Install pytest and httpx for tests. Legacy scripts may call external systems or use real photos. Do not run those against client data.
 
----
-
-## 💻 Local Development Quickstart
-
----
-
-### Step 1: Run the Backend
-
-```powershell
-cd "backend"
-python -m uvicorn app.main:app --reload --port 8000
-```
-- **API Server**: `http://localhost:8000`
-- **Swagger Interactive API Docs**: `http://localhost:8000/docs`
-
----
-
-### Step 2: Run the Frontend
-
-```powershell
-cd "frontend"
-npm run dev
-```
-- **Web App**: `http://localhost:3000`
-
----
-
-## 🔑 Default Administrator Credentials
-
-- **Admin Portal**: [`http://localhost:3000/admin`](http://localhost:3000/admin)
-- **Designated Super Admin Email**: `satosh2005th@gmail.com`
-- **Passcode**: `admin123`
-
----
-
-## 🏗️ Architecture & Tech Stack
-
-```mermaid
-graph TD
-    A["Attendee Webcam / Selfie Capture"] -->|POST /api/photos/match| B["FastAPI Backend (Port 8000)"]
-    B --> C["FaceNet (InceptionResnetV1) 512-d Tensor Extraction"]
-    C --> D["Vector Cosine Similarity Search in SQLite / pgvector"]
-    D --> E["Ranked Matching Photos + Bounding Boxes"]
-    E --> F["Next.js Responsive Gallery (Port 3000)"]
-    
-    G["Google Drive Folder"] -->|Concurrent CDN Downloader| B
-    B --> H["Agglomerative Clustering Engine"]
-    H --> I["Discovered People Clusters (Person 001, 002...)"]
+```sh
+python -m pytest -q test_private_flow.py
+python -m pytest -q test_auth_flow.py test_drive_helpers.py
+python -m pytest -q test_deployment_readiness.py
 ```
 
-- **Frontend**: Next.js 16 (Turbopack), React 19, Tailwind CSS, Lucide Icons, Canvas Confetti.
-- **Backend**: FastAPI, PyTorch 2.2, torchvision, facenet-pytorch, OpenCV, PIL, SQLite / Supabase pgvector.
-- **ML Models**: InceptionResnetV1 (VGGFace2), Haar Cascade Multi-scale Face Detector.
+- 24 targeted tests passed. [Synthetic flow](backend/test_private_flow.py) covers admin login, event creation, invalid uploads, password access, cross-event denial, consent, matching, signed files, expiry, ZIP, share revocation, repeat Drive imports, eight concurrent reads, reopening SQLite and deletion. Drive transport and model outputs were stubbed.
+- Staging PostgreSQL verified RLS on eight tables, private photos bucket, denied anonymous table and RPC access, service role matching, and isolation of two synthetic vectors in a rolled-back transaction.
+- Frontend production build and static export passed. TypeScript passed. ESLint reported 0 errors and 57 warnings. npm audit reported 0 known issues after updating packages. Headless desktop Chrome verified landing widths 390, 768 and 1440, admin login and password entry through to a rendered synthetic gallery image.
 
----
-
-## 🧪 Automated Testing
-
-To run the full end-to-end integration and real-world selfie matching test suite:
-
-```powershell
-cd "backend"
-python test_selfie_match_real.py
-python test_api_full.py
-```
+Remaining checks include a real Docker build, Linux memory under load, full service-role Storage round trips, Drive credentials, physical iOS and Android cameras and downloads, and consented matching accuracy. The legacy test suite was not run wholesale.
