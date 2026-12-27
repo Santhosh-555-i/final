@@ -54,7 +54,8 @@ class TestDeploymentReadiness(unittest.TestCase):
         with open(root_render_yaml, "r", encoding="utf-8") as f:
             content = f.read()
             self.assertIn("healthCheckPath: /api/health", content)
-            self.assertIn("eventlens-backend", content)
+            self.assertIn("eventlens-staging", content)
+            self.assertIn("plan: free", content)
 
         backend_render_yaml = os.path.join(BASE_DIR, "render.yaml")
         self.assertTrue(os.path.exists(backend_render_yaml), "backend render.yaml must exist")
@@ -86,7 +87,9 @@ class TestDeploymentReadiness(unittest.TestCase):
         self.assertTrue(os.path.exists(schema_path), "backend/schema.sql must exist")
         with open(schema_path, "r", encoding="utf-8") as f:
             sql = f.read()
-            self.assertIn("CREATE EXTENSION IF NOT EXISTS vector;", sql)
+            self.assertIn("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;", sql)
+            self.assertIn("SET public=false", sql)
+            self.assertIn("REVOKE EXECUTE", sql)
             self.assertIn("CREATE TABLE IF NOT EXISTS events", sql)
             self.assertIn("CREATE TABLE IF NOT EXISTS photos", sql)
             self.assertIn("CREATE TABLE IF NOT EXISTS face_embeddings", sql)
@@ -117,7 +120,7 @@ class TestDeploymentReadiness(unittest.TestCase):
         self.assertEqual(data["status"], "healthy")
         self.assertEqual(data["project"], settings.PROJECT_NAME)
 
-        res_root = client.get("/")
+        res_root = client.get("/api")
         self.assertEqual(res_root.status_code, 200)
         self.assertIn("docs", res_root.json())
         print(" [OK] API health check endpoints verified.")
@@ -131,9 +134,8 @@ class TestDeploymentReadiness(unittest.TestCase):
             "Access-Control-Request-Headers": "authorization,content-type"
         }
         res = client.options("/api/health", headers=headers)
-        self.assertIn("access-control-allow-origin", res.headers)
-        self.assertEqual(res.headers["access-control-allow-origin"], "https://eventlens-frontend-pr-12.vercel.app")
-        self.assertEqual(res.headers.get("access-control-allow-credentials"), "true")
+        self.assertEqual(res.status_code, 400)
+        self.assertNotIn("access-control-allow-origin", res.headers)
 
         # Simulated request from localhost
         headers_local = {
@@ -143,13 +145,13 @@ class TestDeploymentReadiness(unittest.TestCase):
         res_local = client.options("/api/health", headers=headers_local)
         self.assertIn("access-control-allow-origin", res_local.headers)
         self.assertEqual(res_local.headers["access-control-allow-origin"], "http://localhost:3000")
-        print(" [OK] Dynamic CORS headers for Vercel, Railway, and localhost verified.")
+        print(" [OK] Explicit CORS allowlist verified.")
 
     def test_08_admin_auth_and_profile(self):
         """Verify admin login and JWT bearer token verification."""
         TEST_EMAIL = "deploy-test@example.com"
-        TEST_PASSWORD = "test-deploy-password"
-        TEST_SECRET = "deployment-readiness-secret-32-chars"
+        TEST_PASSWORD = __import__("secrets").token_hex(32)
+        TEST_SECRET = __import__("secrets").token_hex(32)
 
         with patch.multiple(
             "app.routers.auth.settings",

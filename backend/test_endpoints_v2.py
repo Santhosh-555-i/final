@@ -10,8 +10,8 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 TEST_ADMIN_EMAIL = "admin@example.com"
-TEST_ADMIN_PASSWORD = "admin123"
-TEST_JWT_SECRET = "test-jwt-secret-endpoints-v2-32chars"
+TEST_ADMIN_PASSWORD = __import__("secrets").token_hex(32)
+TEST_JWT_SECRET = __import__("secrets").token_hex(32)
 
 with patch.dict(os.environ, {
     "DB_MODE": "sqlite",

@@ -16,9 +16,9 @@ warnings.filterwarnings('ignore', category=UserWarning)
 class FaceMLEngine:
     """
     Memory-Optimized Deep Neural Face Detection & Illumination-Invariant Recognition Engine.
-    - Low-Memory Footprint: < 200MB RAM (Safe for Render Free Tier).
+    - Local CPU inference only. See the benchmark in README.
     - Image Pre-scaling: Caps maximum dimension to 1280px to prevent buffer bloating.
-    - Sequential PyTorch Inference with torch.inference_mode() and gc.collect().
+    - Sequential PyTorch Inference with torch.inference_mode().
     """
 
     def __init__(self):
@@ -34,7 +34,7 @@ class FaceMLEngine:
                 warnings.simplefilter("ignore")
                 import torch
                 from facenet_pytorch import InceptionResnetV1
-                self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+                self.device = torch.device('cpu')
                 # Set num_classes=None or eval() directly
                 self.resnet = InceptionResnetV1(pretrained='vggface2').eval().to(self.device)
                 torch.set_num_threads(1)
@@ -45,7 +45,7 @@ class FaceMLEngine:
                     
                 print(f"[ML Engine] Loaded PyTorch FaceNet (VGGFace2) on {self.device} successfully.")
         except Exception as e:
-            print(f"[ML Engine Notice] FaceNet initialization notice: {e}. Using multi-spectral fallback.")
+            raise RuntimeError("FaceNet unavailable") from e
 
         # 2. Initialize YuNet Deep Neural Face Detector
         self._init_yunet_detector()
@@ -348,7 +348,7 @@ class FaceMLEngine:
         if len(detected_items) == 0:
             if not allow_fallback:
                 del orig_pil, proc_pil, orig_cv
-                gc.collect()
+
                 return []
 
             ch, cw = orig_h // 2, orig_w // 2
@@ -388,7 +388,7 @@ class FaceMLEngine:
 
             # Fallback embedding if FaceNet failed
             if emb is None:
-                emb = self._generate_opencv_512_embedding(aligned_crop)
+                raise RuntimeError("FaceNet failed, refusing incompatible vectors")
 
             # Calculate bounding box coordinates normalized to original photo
             pad_x, pad_y = int(w * 0.15), int(h * 0.15)
@@ -411,7 +411,7 @@ class FaceMLEngine:
 
         # Explicit cleanup of large buffers
         del orig_pil, proc_pil, orig_cv
-        gc.collect()
+
 
         return results
 
@@ -463,4 +463,27 @@ class FaceMLEngine:
         del img_np, hsv, gray, sobelx, sobely, mag
         return vec.tolist()
 
-ml_engine = FaceMLEngine()
+
+class LazyEngine:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.engine = None
+
+    def run(self, method, *args, **kwargs):
+        from app.config import settings
+        if not settings.INDEX_CONSENT:
+            raise RuntimeError("Biometric processing disabled")
+        with self.lock:
+            if self.engine is None:
+                cv2.setNumThreads(1)
+                self.engine = FaceMLEngine()
+            return getattr(self.engine, method)(*args, **kwargs)
+
+    def extract_faces_and_embeddings(self, *args, **kwargs):
+        return self.run("extract_faces_and_embeddings", *args, **kwargs)
+
+    def extract_single_selfie_embedding(self, data):
+        return self.run("extract_single_selfie_embedding", data)
+
+
+ml_engine = LazyEngine()

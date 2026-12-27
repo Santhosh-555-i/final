@@ -4,8 +4,8 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, 'backend')
 
 TEST_ADMIN_EMAIL = "admin@example.com"
-TEST_ADMIN_PASSWORD = "admin123"
-TEST_JWT_SECRET = "test-jwt-secret-admin-sharing-32chars"
+TEST_ADMIN_PASSWORD = __import__("secrets").token_hex(32)
+TEST_JWT_SECRET = __import__("secrets").token_hex(32)
 
 with patch.dict(os.environ, {
     "DB_MODE": "sqlite",

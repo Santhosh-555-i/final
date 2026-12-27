@@ -7,10 +7,10 @@ import urllib.parse
 import numpy as np
 from datetime import datetime, timezone
 from typing import List, Dict, Optional, Tuple, Any
-from passlib.context import CryptContext
+
 from app.config import settings
 
-pwd_context = None  # passlib replaced by direct bcrypt calls below
+
 
 def is_valid_uuid(val) -> bool:
     if not val:
@@ -266,84 +266,36 @@ class DatabaseService:
             conn.close()
             return True
 
-    def resolve_event_id(self, event_id_or_code_or_title: str) -> Optional[str]:
-        if not event_id_or_code_or_title:
-            return None
-        raw = str(event_id_or_code_or_title).strip()
-        unquoted = urllib.parse.unquote(raw).strip()
-        
-        if raw.startswith("mock-"):
-            raw = raw.replace("mock-", "")
-        if unquoted.startswith("mock-"):
-            unquoted = unquoted.replace("mock-", "")
+    def resolve_event_id(self, value):
+        if is_valid_uuid(value):
+            return str(uuid.UUID(str(value)))
+        event = self.get_event_by_code(value)
+        return event["id"] if event else None
 
-        if settings.DB_MODE == "supabase":
-            try:
-                or_filters = [
-                    f"event_code.ilike.{raw}",
-                    f"event_code.ilike.{unquoted}",
-                    f"title.ilike.{raw}",
-                    f"title.ilike.{unquoted}",
-                ]
-                if is_valid_uuid(raw):
-                    or_filters.append(f"id.eq.{raw}")
-                if is_valid_uuid(unquoted) and unquoted != raw:
-                    or_filters.append(f"id.eq.{unquoted}")
-
-                res = self.supabase.table("events").select("id").or_(",".join(or_filters)).limit(1).execute()
-                if res.data:
-                    return res.data[0]["id"]
-                
-                res2 = self.supabase.table("events").select("id").ilike("title", f"%{unquoted}%").order("created_at", desc=True).limit(1).execute()
-                if res2.data:
-                    return res2.data[0]["id"]
-            except Exception as e:
-                raise RuntimeError(f"[Database Error] Supabase resolve_event_id failed: {e}")
-            return raw
-        else:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            
-            cursor.execute("""
-                SELECT id FROM events 
-                WHERE UPPER(id) = UPPER(?) 
-                   OR UPPER(id) = UPPER(?)
-                   OR UPPER(event_code) = UPPER(?) 
-                   OR UPPER(event_code) = UPPER(?)
-                   OR UPPER(title) = UPPER(?)
-                   OR UPPER(title) = UPPER(?)
-                LIMIT 1
-            """, (raw, unquoted, raw, unquoted, raw, unquoted))
-            row = cursor.fetchone()
-            
-            if not row:
-                cursor.execute("""
-                    SELECT id FROM events 
-                    WHERE UPPER(title) LIKE '%' || UPPER(?) || '%'
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                """, (unquoted,))
-                row = cursor.fetchone()
-
-            conn.close()
-            if row:
-                return row["id"]
-            return raw
+    def owned_ids(self, event_id, ids):
+        if not ids:
+            return set()
+        if self.supabase:
+            rows = self.supabase.table("photos").select("id").eq("event_id", event_id).in_("id", ids).execute()
+            return {row["id"] for row in rows.data}
+        with sqlite3.connect(self.db_path) as conn:
+            params = ",".join("?" for _ in ids)
+            return {row[0] for row in conn.execute(
+                f"SELECT id FROM photos WHERE event_id=? AND id IN ({params})", [event_id, *ids])}
 
     def verify_event_password(self, event_code_or_title: str, password: str) -> bool:
         event = self.get_event_by_code(event_code_or_title)
         if not event:
             return False
         if not event.get("is_protected"):
-            return True
+            return False
 
         actual_id = event["id"]
         if settings.DB_MODE == "supabase":
             res = self.supabase.table("events").select("password_hash").eq("id", actual_id).execute()
             if res.data and res.data[0].get("password_hash"):
                 return self._verify_password(password, res.data[0]["password_hash"])
-            return True
+            return False
         else:
             conn = sqlite3.connect(self.db_path)
             conn.row_factory = sqlite3.Row
@@ -353,89 +305,32 @@ class DatabaseService:
             conn.close()
 
             if not row or not row["password_hash"]:
-                return True
+                return False
 
             return self._verify_password(password, row["password_hash"])
 
     def get_event_by_code(self, event_code_or_title: str) -> Optional[Dict]:
-        raw = str(event_code_or_title).strip()
-        unquoted = urllib.parse.unquote(raw).strip()
-        if raw.startswith("mock-"):
-            raw = raw.replace("mock-", "")
-        if unquoted.startswith("mock-"):
-            unquoted = unquoted.replace("mock-", "")
-
-        if settings.DB_MODE == "supabase":
-            try:
-                or_filters = [
-                    f"event_code.ilike.{raw}",
-                    f"event_code.ilike.{unquoted}",
-                    f"title.ilike.{raw}",
-                    f"title.ilike.{unquoted}",
-                ]
-                if is_valid_uuid(raw):
-                    or_filters.append(f"id.eq.{raw}")
-                if is_valid_uuid(unquoted) and unquoted != raw:
-                    or_filters.append(f"id.eq.{unquoted}")
-
-                res = self.supabase.table("events").select("*").or_(",".join(or_filters)).execute()
-                if res.data:
-                    event = res.data[0]
-                    p_res = self.supabase.table("photos").select("id", count="exact").eq("event_id", event["id"]).execute()
-                    event["photo_count"] = p_res.count if p_res.count is not None else len(p_res.data or [])
-                    event.pop("password_hash", None)
-                    event["is_protected"] = bool(event.get("is_protected"))
-                    return event
-                
-                res2 = self.supabase.table("events").select("*").ilike("title", f"%{unquoted}%").order("created_at", desc=True).limit(1).execute()
-                if res2.data:
-                    event = res2.data[0]
-                    p_res = self.supabase.table("photos").select("id", count="exact").eq("event_id", event["id"]).execute()
-                    event["photo_count"] = p_res.count if p_res.count is not None else len(p_res.data or [])
-                    event.pop("password_hash", None)
-                    event["is_protected"] = bool(event.get("is_protected"))
-                    return event
+        value = event_code_or_title.strip()
+        column = "id" if is_valid_uuid(value) else "event_code"
+        value = str(uuid.UUID(value)) if column == "id" else value.upper()
+        if self.supabase:
+            rows = self.supabase.table("events").select("*").eq(column, value).limit(1).execute().data
+            if not rows:
                 return None
-            except Exception as e:
-                raise RuntimeError(f"[Database Error] Supabase get_event_by_code failed: {e}")
+            event = rows[0]
+            event["photo_count"] = self.supabase.table("photos").select(
+                "id", count="exact", head=True).eq("event_id", event["id"]).execute().count or 0
         else:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            
-            cursor.execute("""
-                SELECT * FROM events 
-                WHERE UPPER(event_code) = UPPER(?) 
-                   OR UPPER(event_code) = UPPER(?) 
-                   OR UPPER(title) = UPPER(?) 
-                   OR UPPER(title) = UPPER(?)
-                   OR UPPER(id) = UPPER(?) 
-                   OR UPPER(id) = UPPER(?)
-                LIMIT 1
-            """, (raw, unquoted, raw, unquoted, raw, unquoted))
-            row = cursor.fetchone()
-            
-            if not row:
-                cursor.execute("""
-                    SELECT * FROM events 
-                    WHERE UPPER(title) LIKE '%' || UPPER(?) || '%'
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                """, (unquoted,))
-                row = cursor.fetchone()
-
-            if not row:
-                conn.close()
-                return None
-
-            event = dict(row)
-            cursor.execute("SELECT COUNT(*) FROM photos WHERE event_id = ?", (event["id"],))
-            event["photo_count"] = cursor.fetchone()[0]
-            conn.close()
-
-            event.pop("password_hash", None)
-            event["is_protected"] = bool(event.get("is_protected", 0))
-            return event
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(f"SELECT * FROM events WHERE {column}=? COLLATE NOCASE", (value,)).fetchone()
+                if not row:
+                    return None
+                event = dict(row)
+                event["photo_count"] = conn.execute("SELECT count(*) FROM photos WHERE event_id=?", (event["id"],)).fetchone()[0]
+        event.pop("password_hash", None)
+        event["is_protected"] = bool(event.get("is_protected"))
+        return event
 
     def get_event_by_id(self, event_id: str) -> Optional[Dict]:
         return self.get_event_by_code(event_id)
@@ -443,12 +338,11 @@ class DatabaseService:
     def get_all_events(self) -> List[Dict]:
         if settings.DB_MODE == "supabase":
             try:
-                res = self.supabase.table("events").select("*").order("created_at", desc=True).execute()
+                res = self.supabase.table("events").select("id,title,event_code,created_at,is_protected,drive_link,photos(count)").order("created_at", desc=True).execute()
                 if res.data:
                     events = res.data
                     for ev in events:
-                        p_res = self.supabase.table("photos").select("id", count="exact").eq("event_id", ev["id"]).execute()
-                        ev["photo_count"] = p_res.count if p_res.count is not None else len(p_res.data or [])
+                        ev["photo_count"] = ev.pop("photos")[0]["count"]
                         ev.pop("password_hash", None)
                         ev["is_protected"] = bool(ev.get("is_protected"))
                     return events
@@ -491,7 +385,7 @@ class DatabaseService:
 
         if settings.DB_MODE == "supabase":
             try:
-                res = self.supabase.table("photos").select("*").eq("event_id", actual_event_id).order("created_at", desc=True).range(offset, offset + limit * 2).execute()
+                res = self.supabase.table("photos").select("*").eq("event_id", actual_event_id).order("created_at", desc=True).order("id").range(offset, offset + limit - 1).execute()
                 photos = res.data or []
                 formatted = [self._format_photo_record(p) for p in photos]
                 
@@ -513,8 +407,8 @@ class DatabaseService:
                 """SELECT id, event_id, image_url, thumbnail_url, created_at 
                    FROM photos 
                    WHERE event_id = ? 
-                   ORDER BY created_at DESC""",
-                (actual_event_id,)
+                   ORDER BY created_at DESC, id LIMIT ? OFFSET ?""",
+                (actual_event_id, limit, offset)
             )
             rows = cursor.fetchall()
             conn.close()
@@ -528,7 +422,7 @@ class DatabaseService:
                 if key not in unique_photos:
                     unique_photos[key] = p
             all_unique = list(unique_photos.values())
-            return all_unique[offset:offset+limit]
+            return all_unique[:limit]
 
     def insert_face_embeddings_for_photo(
         self, photo_id: str, event_id: str, faces: List[Dict], image_url: str = ""
@@ -631,24 +525,11 @@ class DatabaseService:
         photos_to_process = []
         if settings.DB_MODE == "supabase":
             try:
-                # 1. Fetch all photos
-                query = self.supabase.table("photos").select("id, event_id, image_url, thumbnail_url")
+                query = self.supabase.table("photos").select(
+                    "id,event_id,image_url,thumbnail_url,face_embeddings()").is_("face_embeddings", "null")
                 if actual_event_id:
                     query = query.eq("event_id", actual_event_id)
-                p_res = query.order("created_at", desc=True).limit(500).execute()
-                all_photos = p_res.data or []
-
-                # 2. Fetch existing photo_ids from face_embeddings
-                fe_query = self.supabase.table("face_embeddings").select("photo_id")
-                if actual_event_id:
-                    fe_query = fe_query.eq("event_id", actual_event_id)
-                fe_res = fe_query.execute()
-                existing_pids = {r["photo_id"] for r in (fe_res.data or []) if r.get("photo_id")}
-
-                # Filter photos that need embeddings
-                for p in all_photos:
-                    if p["id"] not in existing_pids:
-                        photos_to_process.append(p)
+                photos_to_process = query.order("created_at").limit(100).execute().data or []
             except Exception as e:
                 print(f"[Face Backfill Error] Supabase photo scan failed: {e}")
         else:
@@ -729,7 +610,7 @@ class DatabaseService:
                     diag["opencv_decode_error"] = str(c_err)
 
                 # 3. Face Detection & Embedding Extraction
-                faces = ml_engine.extract_faces_and_embeddings(img_bytes, allow_fallback=True)
+                faces = ml_engine.extract_faces_and_embeddings(img_bytes, allow_fallback=False)
                 diag["faces_detected"] = len(faces)
                 total_faces_detected += len(faces)
 
@@ -771,10 +652,10 @@ class DatabaseService:
         return summary
 
     def insert_photo_and_embeddings(
-        self, event_id: str, image_url: str, thumbnail_url: str, faces: List[Dict]
+        self, event_id: str, image_url: str, thumbnail_url: str, faces: List[Dict], photo_id=None
     ) -> Dict:
         actual_event_id = self.resolve_event_id(event_id) or event_id
-        photo_id = str(uuid.uuid4())
+        photo_id = photo_id or str(uuid.uuid4())
         created_at = datetime.now(timezone.utc).isoformat()
 
         if settings.DB_MODE == "supabase":
@@ -827,16 +708,11 @@ class DatabaseService:
 
             self.invalidate_event_cache(actual_event_id)
 
-            return {
-                "id": photo_id,
-                "event_id": actual_event_id,
-                "image_url": image_url,
-                "thumbnail_url": thumbnail_url,
-                "created_at": created_at,
-                "faces_detected": len(faces)
-            }
+            return self._format_photo_record(dict(id=photo_id, event_id=actual_event_id, image_url=image_url, thumbnail_url=thumbnail_url, created_at=created_at, faces_detected=len(faces)))
 
     def _get_or_load_event_vector_matrix(self, actual_event_id: str) -> Optional[Dict]:
+        if len(self._vector_cache) >= 4 and actual_event_id not in self._vector_cache:
+            self._vector_cache.pop(next(iter(self._vector_cache)))
         if actual_event_id in self._vector_cache:
             return self._vector_cache[actual_event_id]
 
@@ -846,7 +722,7 @@ class DatabaseService:
         cursor.execute("""
             SELECT fe.id as emb_id, fe.photo_id, fe.embedding_json, fe.bounding_box_json, p.image_url, p.thumbnail_url
             FROM face_embeddings fe
-            JOIN photos p ON fe.photo_id = p.id
+            JOIN photos p ON fe.photo_id = p.id AND p.event_id = fe.event_id
             WHERE fe.event_id = ?
         """, (actual_event_id,))
         rows = cursor.fetchall()
@@ -899,133 +775,16 @@ class DatabaseService:
 
         if settings.DB_MODE == "supabase":
             matches = []
-            rpc_success = False
-
-            # 1. Try match_faces RPC (existing function in Supabase)
-            try:
-                rpc_res = self.supabase.rpc("match_faces", {
-                    "query_embedding": selfie_list,
-                    "match_threshold": float(threshold),
-                    "match_count": 50
-                }).execute()
-                if rpc_res.data:
-                    rpc_success = True
-                    for row in rpc_res.data:
-                        sim_val = round(float(row.get("similarity", 0.0)), 4)
-                        pid = row.get("photo_id")
-                        candidate_id = row.get("id")
-                        
-                        # Find matching photo record belonging to target event
-                        p_res = None
-                        if pid:
-                            p_res = self.supabase.table("photos").select("*").eq("id", pid).eq("event_id", actual_event_id).maybe_single().execute()
-                        
-                        if not (p_res and p_res.data) and candidate_id:
-                            # Try candidate_id as photo_id first
-                            p_res = self.supabase.table("photos").select("*").eq("id", candidate_id).eq("event_id", actual_event_id).maybe_single().execute()
-                            # If not found, candidate_id may be the face_embeddings row id
-                            if not (p_res and p_res.data):
-                                fe_row = self.supabase.table("face_embeddings").select("photo_id, event_id").eq("id", candidate_id).maybe_single().execute()
-                                if fe_row and fe_row.data and fe_row.data.get("photo_id"):
-                                    real_pid = fe_row.data["photo_id"]
-                                    p_res = self.supabase.table("photos").select("*").eq("id", real_pid).eq("event_id", actual_event_id).maybe_single().execute()
-                        
-                        if not (p_res and p_res.data) and (row.get("image_url") or row.get("image_name")):
-                            img_ref = row.get("image_url") or row.get("image_name")
-                            p_res = self.supabase.table("photos").select("*").eq("event_id", actual_event_id).ilike("image_url", f"%{img_ref}%").maybe_single().execute()
-
-                        if p_res and p_res.data:
-                            p_formatted = self._format_photo_record(p_res.data)
-                            matches.append({
-                                "photo_id": p_res.data["id"],
-                                "image_url": p_formatted["image_url"],
-                                "thumbnail_url": p_formatted["thumbnail_url"],
-                                "similarity": sim_val,
-                                "bounding_box": row.get("bounding_box")
-                            })
-            except Exception as e:
-                print(f"[Vector Search Notice] match_faces RPC attempt: {e}")
-
-            # 2. Try match_face_embeddings RPC (if target_event_id version is available)
-            if not rpc_success:
-                try:
-                    rpc_res = self.supabase.rpc("match_face_embeddings", {
-                        "target_event_id": actual_event_id,
-                        "query_embedding": selfie_list,
-                        "match_threshold": float(threshold),
-                        "match_count": 50
-                    }).execute()
-                    if rpc_res.data:
-                        rpc_success = True
-                        for row in rpc_res.data:
-                            p_res = self.supabase.table("photos").select("*").eq("id", row["photo_id"]).maybe_single().execute()
-                            if p_res and p_res.data:
-                                p_formatted = self._format_photo_record(p_res.data)
-                                matches.append({
-                                    "photo_id": row["photo_id"],
-                                    "image_url": p_formatted["image_url"],
-                                    "thumbnail_url": p_formatted["thumbnail_url"],
-                                    "similarity": round(float(row["similarity"]), 4),
-                                    "bounding_box": row.get("bounding_box")
-                                })
-                except Exception as e:
-                    print(f"[Vector Search Notice] match_face_embeddings RPC attempt: {e}")
-
-            # 3. Direct Event Vector Search Fallback (Zero RPC dependency, guarantees 100% event isolation)
-            if not matches:
-                try:
-                    # Query all face embeddings for this specific event
-                    fe_res = self.supabase.table("face_embeddings").select("id, photo_id, embedding, bounding_box").eq("event_id", actual_event_id).execute()
-                    fe_data = fe_res.data or []
-                    
-                    if fe_data:
-                        # Collect unique photo IDs
-                        p_ids = list({f["photo_id"] for f in fe_data if f.get("photo_id")})
-                        photo_map = {}
-                        if p_ids:
-                            p_res = self.supabase.table("photos").select("*").in_("id", p_ids).execute()
-                            for p in (p_res.data or []):
-                                photo_map[p["id"]] = self._format_photo_record(p)
-
-                        best_matches_by_photo = {}
-                        for fe in fe_data:
-                            raw_emb = fe.get("embedding")
-                            if not raw_emb:
-                                continue
-                            if isinstance(raw_emb, str):
-                                try:
-                                    raw_emb = json.loads(raw_emb)
-                                except Exception:
-                                    continue
-                            
-                            v_emb = np.array(raw_emb, dtype=np.float32)
-                            norm_emb = np.linalg.norm(v_emb)
-                            if norm_emb > 0:
-                                v_emb = v_emb / norm_emb
-
-                            sim_score = float(np.dot(v_selfie, v_emb))
-                            if sim_score >= threshold:
-                                pid = fe.get("photo_id")
-                                p_info = photo_map.get(pid)
-                                if p_info:
-                                    if pid not in best_matches_by_photo or sim_score > best_matches_by_photo[pid]["similarity"]:
-                                        bbox = fe.get("bounding_box")
-                                        if isinstance(bbox, str):
-                                            try:
-                                                bbox = json.loads(bbox)
-                                            except Exception:
-                                                pass
-                                        best_matches_by_photo[pid] = {
-                                            "photo_id": pid,
-                                            "image_url": p_info["image_url"],
-                                            "thumbnail_url": p_info["thumbnail_url"],
-                                            "similarity": round(sim_score, 4),
-                                            "bounding_box": bbox
-                                        }
-
-                        matches = list(best_matches_by_photo.values())
-                except Exception as fallback_err:
-                    print(f"[Vector Search Error] Direct Supabase fallback error: {fallback_err}")
+            rows = self.supabase.rpc("match_face_embeddings", {
+                "target_event_id": actual_event_id, "query_embedding": selfie_list,
+                "match_threshold": float(threshold), "match_count": 50
+            }).execute().data
+            if not rows:
+                return []
+            photos = self.supabase.table("photos").select("id,image_url,thumbnail_url").eq(
+                "event_id", actual_event_id).in_("id", [row["photo_id"] for row in rows]).execute()
+            by_id = {p["id"]: self._format_photo_record(p) for p in photos.data}
+            matches = [dict(by_id[row["photo_id"]], **row) for row in rows if row["photo_id"] in by_id]
 
             # Deduplicate by normalized image key / photo_id taking highest similarity
             unique_matches = {}
@@ -1051,6 +810,8 @@ class DatabaseService:
 
             for idx, similarity in enumerate(sims):
                 sim_val = float(similarity)
+                if sim_val < threshold:
+                    continue
                 m = metas[idx]
                 pid = m["photo_id"]
                 resolved_img = storage_service.resolve_image_url(m["image_url"], is_thumbnail=False)
@@ -1071,50 +832,43 @@ class DatabaseService:
             return sorted_matches
 
     def delete_photo(self, photo_id: str) -> bool:
-        self.invalidate_event_cache()
-        if settings.DB_MODE == "supabase":
-            try:
-                self.supabase.table("face_embeddings").delete().eq("photo_id", photo_id).execute()
-                self.supabase.table("photos").delete().eq("id", photo_id).execute()
-                return True
-            except Exception as e:
-                raise RuntimeError(f"[Database Error] Supabase delete_photo failed: {e}")
-        else:
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM face_embeddings WHERE photo_id = ?", (photo_id,))
-            cursor.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
-            conn.commit()
-            conn.close()
-            return True
+        return self.delete_photos_batch([photo_id]) == 1
 
     def delete_photos_batch(self, photo_ids: List[str]) -> int:
-        if not photo_ids:
-            return 0
+        from app.storage import storage_service
         self.invalidate_event_cache()
-
-        if settings.DB_MODE == "supabase":
-            try:
-                for pid in photo_ids:
-                    self.supabase.table("face_embeddings").delete().eq("photo_id", pid).execute()
-                    self.supabase.table("photos").delete().eq("id", pid).execute()
-                return len(photo_ids)
-            except Exception as e:
-                raise RuntimeError(f"[Database Error] Supabase delete_photos_batch failed: {e}")
-        else:
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            for pid in photo_ids:
-                cursor.execute("DELETE FROM face_embeddings WHERE photo_id = ?", (pid,))
-                cursor.execute("DELETE FROM photos WHERE id = ?", (pid,))
-            conn.commit()
-            conn.close()
-            return len(photo_ids)
+        removed = 0
+        for index in range(0, len(photo_ids), 50):
+            ids = photo_ids[index:index+50]
+            marks = ",".join("?" for _ in ids)
+            if self.supabase:
+                rows = self.supabase.table("photos").select("image_url,thumbnail_url").in_("id", ids).execute().data
+            else:
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.row_factory = sqlite3.Row
+                    rows = conn.execute(f"SELECT image_url,thumbnail_url FROM photos WHERE id IN ({marks})", ids).fetchall()
+            for row in rows:
+                storage_service.delete_photo_files(row["image_url"], row["thumbnail_url"])
+            if self.supabase:
+                self.supabase.table("photos").delete().in_("id", ids).execute()
+            else:
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute(f"DELETE FROM face_embeddings WHERE photo_id IN ({marks})", ids)
+                    conn.execute(f"DELETE FROM photos WHERE id IN ({marks})", ids)
+            removed += len(rows)
+        return removed
 
     def delete_event(self, event_id_or_code: str) -> bool:
-        actual_id = self.resolve_event_id(event_id_or_code) or event_id_or_code
+        actual_id = self.resolve_event_id(event_id_or_code)
+        if not actual_id:
+            return False
+        while True:
+            photos = self.get_event_photos(actual_id, limit=50)
+            if not photos:
+                break
+            if not self.delete_photos_batch([p["id"] for p in photos]):
+                raise RuntimeError("Deletion made no progress")
         self.invalidate_event_cache(actual_id)
-        
         if settings.DB_MODE == "supabase":
             try:
                 self.supabase.table("face_embeddings").delete().eq("event_id", actual_id).execute()
@@ -1136,7 +890,7 @@ class DatabaseService:
             cursor.execute("DELETE FROM share_tokens WHERE event_id = ?", (actual_id,))
             cursor.execute("DELETE FROM audit_logs WHERE event_id = ?", (actual_id,))
             cursor.execute("DELETE FROM event_settings WHERE event_id = ?", (actual_id,))
-            cursor.execute("DELETE FROM events WHERE id = ? OR UPPER(event_code) = UPPER(?)", (actual_id, actual_id))
+            cursor.execute("DELETE FROM events WHERE id = ?", (actual_id,))
             conn.commit()
             conn.close()
             return True
@@ -1216,10 +970,10 @@ class DatabaseService:
                 photo_ids = json.loads(row["photo_ids_json"]) if isinstance(row["photo_ids_json"], str) else row["photo_ids_json"]
                 
                 photos = []
-                for pid in photo_ids:
-                    p_res = self.supabase.table("photos").select("id, image_url, thumbnail_url, created_at").eq("id", pid).maybe_single().execute()
-                    if p_res.data:
-                        photos.append(self._format_photo_record(p_res.data))
+                if photo_ids:
+                    result = self.supabase.table("photos").select("*").eq(
+                        "event_id", row["event_id"]).in_("id", photo_ids).execute()
+                    photos = [self._format_photo_record(p) for p in result.data]
 
                 return {
                     "token": token,
@@ -1252,7 +1006,7 @@ class DatabaseService:
             photo_ids = json.loads(row["photo_ids_json"])
             photos = []
             for pid in photo_ids:
-                cursor.execute("SELECT id, image_url, thumbnail_url, created_at FROM photos WHERE id = ?", (pid,))
+                cursor.execute("SELECT id, image_url, thumbnail_url, created_at FROM photos WHERE id = ? AND event_id = ?", (pid, row["event_id"]))
                 p = cursor.fetchone()
                 if p:
                     photos.append(self._format_photo_record(dict(p)))
@@ -1284,6 +1038,7 @@ class DatabaseService:
 
     # --- PRIVACY & BIOMETRIC DELETION ---
     def delete_event_biometrics(self, event_id: str) -> bool:
+        self.invalidate_event_cache(event_id)
         actual_id = self.resolve_event_id(event_id) or event_id
         if settings.DB_MODE == "supabase":
             try:
@@ -1376,7 +1131,7 @@ class DatabaseService:
         actual_event_id = self.resolve_event_id(event_id) or event_id
         default_settings = {
             "event_id": actual_event_id,
-            "similarity_threshold": 0.35,
+            "similarity_threshold": settings.SIMILARITY_THRESHOLD,
             "retention_days": 90,
             "selfie_search_enabled": 1,
             "downloads_enabled": 1

@@ -1,5 +1,7 @@
+from fastapi import Request
+from app.routers.auth import event_access
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 from app.database import db_service
 from app.routers.auth import get_current_admin
@@ -12,13 +14,18 @@ class CreateShareLinkRequest(BaseModel):
     expiry_hours: Optional[int] = 48
 
 class UpdateSettingsRequest(BaseModel):
-    similarity_threshold: float
-    retention_days: int
+    similarity_threshold: float = Field(ge=0.5, le=1)
+    retention_days: int = Field(ge=1, le=3650)
     selfie_search_enabled: bool
     downloads_enabled: bool
 
 @router.post("/create")
-def create_share_link(req: CreateShareLinkRequest):
+def create_share_link(request: Request, req: CreateShareLinkRequest):
+    req.event_id = event_access(request, req.event_id)
+    if len(req.photo_ids) > 100 or not 1 <= (req.expiry_hours or 0) <= 168:
+        raise HTTPException(422, "Maximum 100 photos and 168 hours")
+    if set(req.photo_ids) != db_service.owned_ids(req.event_id, req.photo_ids):
+        raise HTTPException(403, "Invalid photo selection")
     """
     Generates a secure temporary sharing token without exposing raw biometric data.
     """
@@ -70,7 +77,8 @@ def get_audit_logs(event_id: str, limit: int = 50, admin_email: str = Depends(ge
     return {"success": True, "logs": logs}
 
 @router.get("/settings/{event_id}")
-def get_event_settings(event_id: str):
+def get_event_settings(request: Request, event_id: str):
+    event_id = event_access(request, event_id)
     """
     Returns custom privacy & search settings for an event.
     """

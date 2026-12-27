@@ -1,3 +1,4 @@
+from threading import BoundedSemaphore
 import base64
 import io
 import uuid
@@ -14,7 +15,23 @@ from app.storage import storage_service
 from app.config import settings
 
 # Dedicated background worker thread pool to keep FastAPI main event loop free (<50ms response)
-sync_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="drive_sync_worker")
+sync_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drive_sync_worker")
+
+slots = BoundedSemaphore(4)
+
+
+def enqueue_sync(event_id, link):
+    if not slots.acquire(blocking=False):
+        raise HTTPException(429, "Drive queue full. Retry later.")
+    try:
+        task_id = task_tracker.create_task(event_id)
+        future = sync_executor.submit(_run_drive_sync_worker, event_id, link, task_id)
+        future.add_done_callback(lambda _: slots.release())
+        return task_id
+    except Exception:
+        slots.release()
+        raise
+
 
 def _run_drive_sync_worker(target_event_id: str, drive_link: str, task_id: str):
     try:
@@ -55,23 +72,11 @@ def sync_google_drive(req: SyncDriveRequest, background_tasks: BackgroundTasks):
         target_event = db_service.get_event_by_code(req.event_code) or db_service.get_event_by_id(req.event_code)
 
     if not target_event:
-        events = db_service.get_all_events()
-        if events:
-            target_event = events[0]
-        else:
-            target_event = db_service.create_event(
-                title="Event Gallery",
-                event_code=req.event_code or "EVENT2026",
-                drive_link=req.drive_link
-            )
+        raise HTTPException(404, "Specify an existing event")
 
     target_event_id = target_event["id"]
 
-    # Create tracking task
-    task_id = task_tracker.create_task(target_event_id)
-
-    # Launch in non-blocking dedicated threadpool worker
-    sync_executor.submit(_run_drive_sync_worker, target_event_id, req.drive_link.strip(), task_id)
+    task_id = enqueue_sync(target_event_id, req.drive_link.strip())
 
     db_service.log_audit_action(target_event_id, "ADMIN_SYNC_DRIVE_STARTED", {
         "task_id": task_id,
@@ -100,6 +105,8 @@ def index_faces(req: IndexFacesRequest):
         else:
             raise HTTPException(status_code=404, detail="Event not found.")
 
+    if not settings.INDEX_CONSENT:
+        raise HTTPException(403, "Index only consented images on the local worker")
     res = db_service.backfill_missing_embeddings(event_id=event["id"])
 
     db_service.log_audit_action(event["id"], "ADMIN_INDEX_FACES", {
@@ -126,6 +133,8 @@ def backfill_all_embeddings(event_id: Optional[str] = Query(None)):
     Scans all photos across all events (or single event) with 0 embeddings
     and generates 512-d FaceNet embeddings in the database.
     """
+    if not settings.INDEX_CONSENT:
+        raise HTTPException(403, "Index only consented images on the local worker")
     res = db_service.backfill_missing_embeddings(event_id=event_id)
     return {
         "success": True,
@@ -158,7 +167,7 @@ def get_event_stats(event_id: str):
         else:
             raise HTTPException(status_code=404, detail="Event not found.")
 
-    photos = db_service.get_event_photos(event_id, limit=1000)
+    photo_count = event["photo_count"]
     clusters = db_service.get_event_clusters(event_id) if hasattr(db_service, "get_event_clusters") else []
 
     total_faces = 0
@@ -175,13 +184,13 @@ def get_event_stats(event_id: str):
             total_faces = cursor.fetchone()[0]
             conn.close()
     except Exception:
-        total_faces = len(photos)
+        total_faces = photo_count
 
     return {
         "event_id": event_id,
         "event_code": event.get("event_code"),
         "title": event.get("title"),
-        "total_photos": len(photos),
+        "total_photos": photo_count,
         "total_faces_detected": total_faces,
         "total_clusters": len(clusters),
         "is_protected": event.get("is_protected", False),

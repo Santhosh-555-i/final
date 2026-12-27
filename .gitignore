@@ -51,3 +51,7 @@ Thumbs.db
 *.exe
 keep_tunnel_alive.ps1
 
+
+.pytest_cache/
+*.tsbuildinfo
+*service-account*.json

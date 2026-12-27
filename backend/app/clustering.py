@@ -353,6 +353,16 @@ class FaceClusteringEngine:
         return True
 
     def merge_clusters(self, target_cluster_id: str, source_cluster_id: str) -> bool:
+        ids = [target_cluster_id, source_cluster_id]
+        if settings.DB_MODE == "supabase":
+            rows = self._get_supabase().table("person_clusters").select("event_id").in_("id", ids).execute().data
+            owners = [row["event_id"] for row in rows]
+        else:
+            with sqlite3.connect(self.db_path) as conn:
+                owners = [row[0] for row in conn.execute(
+                    "SELECT event_id FROM person_clusters WHERE id IN (?,?)", ids)]
+        if len(owners) != 2 or owners[0] != owners[1]:
+            raise ValueError("Select two clusters from the same event")
         if settings.DB_MODE == "supabase":
             supabase = self._get_supabase()
             supabase.table("face_embeddings").update({"cluster_id": target_cluster_id}).eq("cluster_id", source_cluster_id).execute()

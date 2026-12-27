@@ -4,7 +4,7 @@
 -- =========================================================
 
 -- Enable pgvector and UUID extensions
-CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
 -- 1. Events Table
@@ -128,6 +128,7 @@ RETURNS TABLE (
     bounding_box JSONB
 )
 LANGUAGE plpgsql
+SET search_path = public, extensions, pg_temp
 AS $$
 BEGIN
     RETURN QUERY
@@ -138,8 +139,8 @@ BEGIN
     FROM face_embeddings fe
     WHERE fe.event_id = target_event_id
       AND 1 - (fe.embedding <=> query_embedding) >= match_threshold
-    ORDER BY similarity DESC
-    LIMIT match_count;
+    ORDER BY fe.embedding <=> query_embedding
+    LIMIT LEAST(100, GREATEST(0, match_count));
 END;
 $$;
 
@@ -147,36 +148,6 @@ DROP FUNCTION IF EXISTS match_faces(vector, FLOAT, INT);
 DROP FUNCTION IF EXISTS match_faces(vector(512), FLOAT, INT);
 DROP FUNCTION IF EXISTS match_faces;
 
-CREATE OR REPLACE FUNCTION match_faces(
-    query_embedding vector(512),
-    match_threshold FLOAT DEFAULT 0.55,
-    match_count INT DEFAULT 50
-)
-RETURNS TABLE (
-    id UUID,
-    photo_id UUID,
-    event_id UUID,
-    similarity FLOAT,
-    bounding_box JSONB
-)
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    RETURN QUERY
-    SELECT 
-        fe.id,
-        fe.photo_id,
-        fe.event_id,
-        1 - (fe.embedding <=> query_embedding) AS similarity,
-        fe.bounding_box
-    FROM face_embeddings fe
-    WHERE 1 - (fe.embedding <=> query_embedding) >= match_threshold
-    ORDER BY similarity DESC
-    LIMIT match_count;
-END;
-$$;
-
--- =========================================================
 -- Row Level Security (RLS) & Security Policies
 -- =========================================================
 ALTER TABLE IF EXISTS public.events ENABLE ROW LEVEL SECURITY;
@@ -187,39 +158,19 @@ ALTER TABLE IF EXISTS public.share_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.event_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.sync_jobs ENABLE ROW LEVEL SECURITY;
-
--- Allow public read access to public event galleries
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow public select events' AND tablename = 'events') THEN
-        CREATE POLICY "Allow public select events" ON public.events FOR SELECT USING (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow public select photos' AND tablename = 'photos') THEN
-        CREATE POLICY "Allow public select photos" ON public.photos FOR SELECT USING (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow public select person_clusters' AND tablename = 'person_clusters') THEN
-        CREATE POLICY "Allow public select person_clusters" ON public.person_clusters FOR SELECT USING (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow public select event_settings' AND tablename = 'event_settings') THEN
-        CREATE POLICY "Allow public select event_settings" ON public.event_settings FOR SELECT USING (true);
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow service_role full access to face_embeddings' AND tablename = 'face_embeddings') THEN
-        CREATE POLICY "Allow service_role full access to face_embeddings" ON public.face_embeddings USING (auth.role() = 'service_role');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow service_role full access to share_tokens' AND tablename = 'share_tokens') THEN
-        CREATE POLICY "Allow service_role full access to share_tokens" ON public.share_tokens USING (auth.role() = 'service_role');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow service_role full access to audit_logs' AND tablename = 'audit_logs') THEN
-        CREATE POLICY "Allow service_role full access to audit_logs" ON public.audit_logs USING (auth.role() = 'service_role');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'Allow service_role full access to sync_jobs' AND tablename = 'sync_jobs') THEN
-        CREATE POLICY "Allow service_role full access to sync_jobs" ON public.sync_jobs USING (auth.role() = 'service_role');
-    END IF;
-END $$;
-
--- 9. Storage Buckets & Policies for Photo Storage
-INSERT INTO storage.buckets (id, name, public)
-VALUES ('photos', 'photos', true)
-ON CONFLICT (id) DO UPDATE SET public = true;
-
-
+DROP POLICY IF EXISTS "Allow public select events" ON public.events;
+DROP POLICY IF EXISTS "Allow public select photos" ON public.photos;
+DROP POLICY IF EXISTS "Allow public select person_clusters" ON public.person_clusters;
+DROP POLICY IF EXISTS "Allow public select event_settings" ON public.event_settings;
+REVOKE ALL ON public.events, public.photos, public.person_clusters, public.face_embeddings,
+ public.share_tokens, public.audit_logs, public.event_settings, public.sync_jobs FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.match_face_embeddings(uuid,vector,float,int) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.match_face_embeddings(uuid,vector,float,int) TO service_role;
+INSERT INTO storage.buckets (id,name,public) VALUES ('photos','photos',false)
+ON CONFLICT (id) DO UPDATE SET public=false;
+CREATE INDEX IF NOT EXISTS photos_event_time ON photos(event_id,created_at DESC);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.events, public.photos, public.person_clusters,
+ public.face_embeddings, public.share_tokens, public.audit_logs, public.event_settings, public.sync_jobs TO service_role;
+ALTER TABLE sync_jobs ADD COLUMN IF NOT EXISTS event_id uuid REFERENCES events(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS sync_jobs_by_event ON sync_jobs(event_id);
+CREATE INDEX IF NOT EXISTS faces_by_photo ON face_embeddings(photo_id);

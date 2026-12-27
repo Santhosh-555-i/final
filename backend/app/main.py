@@ -1,9 +1,10 @@
+import asyncio
 import os
 from fastapi import FastAPI, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+
 from app.config import settings
-from app.storage import storage_service
+
 from app.routers import events, photos, auth, clusters, sharing, admin_sync, search_face
 
 app = FastAPI(
@@ -13,22 +14,46 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
-# Enable CORS for Vercel frontends, localhost, Railway, Render, and configured origins
-cors_origins = list(dict.fromkeys(
-    settings.CORS_ORIGINS + [
-        "https://photo-lake-six.vercel.app",
-        "http://localhost:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:3001",
-    ]
-))
+from fastapi import Depends, Request
+from time import monotonic
+
+# Per-process window for the single-worker free deployment.
+windows = {}
+media_slot = asyncio.Semaphore(1)
+
+@app.middleware("http")
+async def limits(request: Request, call_next):
+    if request.method in {"POST", "PUT", "DELETE"}:
+        path = request.url.path
+        maximum = 12 * 1024**2 if path.endswith(("/upload-batch", "/match", "/search-face")) else 256 * 1024
+        length = request.headers.get("content-length", "0" if request.method == "DELETE" else "")
+        if not length.isdigit() or len(length) > 10 or int(length) > maximum:
+            return Response(status_code=413)
+        minute = int(monotonic() // 60)
+        if minute not in windows:
+            windows.clear()
+            windows[minute] = {}
+        counts = windows[minute]
+        login = path.endswith(("/login", "/verify-password"))
+        key = (request.client.host if request.client else "", login)
+        if len(counts) >= 4096 or counts.get(key, 0) >= (8 if login else 90):
+            return Response(status_code=429, headers={"Retry-After": "60"})
+        counts[key] = counts.get(key, 0) + 1
+    heavy = request.url.path.endswith(("/upload-batch", "/match", "/search-face", "/download-zip", "/import-drive"))
+    if heavy:
+        if media_slot.locked():
+            return Response(status_code=429, headers={"Retry-After": "3"})
+        async with media_slot:
+            response = await call_next(request)
+    else:
+        response = await call_next(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_origin_regex=r"https://.*\.vercel\.app|https://.*\.up\.railway\.app|https://.*\.onrender\.com|http://localhost:\d+|http://127\.0\.0\.1:\d+",
-    allow_credentials=True,
+    allow_origins=settings.CORS_ORIGINS,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"],
     allow_headers=["*"],
     expose_headers=["*"],
@@ -39,73 +64,16 @@ from fastapi.middleware.gzip import GZipMiddleware
 # Configure High-Speed GZip Compression
 app.add_middleware(GZipMiddleware, minimum_size=800)
 
-# Legacy /static route fallback to ensure zero 404s for old database paths
-@app.get("/static/raw/{filename:path}")
-@app.get("/static/thumbnails/{filename:path}")
-@app.get("/static/{folder}/{filename:path}")
-async def serve_static_or_supabase_fallback(filename: str, folder: str = "raw"):
-    clean_name = storage_service.extract_clean_filename(filename)
-    sub = "thumbnails" if (folder == "thumbnails" or clean_name.startswith("thumb_")) else "raw"
-    
-    # 1. Local filesystem check
-    local_path = os.path.join(settings.LOCAL_STORAGE_DIR, sub, clean_name)
-    if os.path.exists(local_path):
-        try:
-            with open(local_path, "rb") as f:
-                content = f.read()
-            return Response(
-                content=content,
-                media_type="image/jpeg",
-                headers={"Cache-Control": "public, max-age=604800, immutable"}
-            )
-        except Exception:
-            pass
-
-    # 2. Supabase storage fallback
-    photo_bytes = storage_service.get_photo_bytes(clean_name)
-    if photo_bytes:
-        return Response(
-            content=photo_bytes,
-            media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=604800, immutable"}
-        )
-
-    raise HTTPException(status_code=404, detail=f"Image {clean_name} not found")
-
-# Mount local storage directory for static image serving when available
-if os.path.exists(settings.LOCAL_STORAGE_DIR):
-    app.mount("/static", StaticFiles(directory=settings.LOCAL_STORAGE_DIR), name="static")
-
 # Include API Routers
 app.include_router(auth.router, prefix=settings.API_PREFIX)
 app.include_router(events.router, prefix=settings.API_PREFIX)
 app.include_router(photos.router, prefix=settings.API_PREFIX)
-app.include_router(admin_sync.router, prefix=settings.API_PREFIX)
+app.include_router(admin_sync.router, dependencies=[Depends(auth.get_current_admin)], prefix=settings.API_PREFIX)
 app.include_router(search_face.router, prefix=settings.API_PREFIX)
 app.include_router(clusters.router, prefix=settings.API_PREFIX)
 app.include_router(sharing.router, prefix=settings.API_PREFIX)
 
-@app.on_event("startup")
-async def on_startup_auto_backfill():
-    """
-    Spawns background task on startup to scan photos with missing embeddings
-    and automatically index them without blocking the server.
-    """
-    import threading
-    import time
-    from app.database import db_service
-
-    def _run_backfill():
-        time.sleep(3)  # Wait for server to bind ports
-        try:
-            print("[Startup] Triggering automatic face embedding verification & backfill...")
-            db_service.backfill_missing_embeddings()
-        except Exception as e:
-            print(f"[Startup Backfill Notice] {e}")
-
-    threading.Thread(target=_run_backfill, daemon=True, name="startup_face_backfill").start()
-
-@app.get("/")
+@app.get("/api")
 def root():
     return {
         "message": "Welcome to EventLens AI Facial Recognition & Photo Distribution API",

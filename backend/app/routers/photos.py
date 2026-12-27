@@ -1,3 +1,6 @@
+from fastapi import Request
+from app.routers.auth import event_access
+from PIL import Image
 import io
 import zipfile
 import requests
@@ -17,51 +20,39 @@ from app.routers.auth import get_current_admin
 
 router = APIRouter(prefix="/photos", tags=["Photos"])
 
-@router.post("/upload-batch", response_model=List[PhotoOut], status_code=status.HTTP_201_CREATED)
-async def upload_photos_batch(
-    event_id: str = Form(...),
-    files: List[UploadFile] = File(...),
-    admin_email: str = Depends(get_current_admin)
-):
-    """
-    Accepts bulk event photos + event_id.
-    Processes each photo: saves raw & thumbnail, detects all faces, extracts 512-d vector embeddings,
-    and indexes them in database.
-    """
-    if not files:
-        raise HTTPException(status_code=400, detail="No photo files uploaded.")
+def validate_image(data):
+    if len(data) > 10 * 1024**2:
+        raise HTTPException(413, "Maximum image size is 10 MiB")
+    try:
+        with Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as image:
+            if image.width * image.height > 16000000 or getattr(image, "is_animated", False):
+                raise ValueError()
+            image.verify()
+    except Exception:
+        raise HTTPException(422, "Use a valid JPEG, PNG or WebP up to 16 megapixels")
 
-    processed_photos = []
 
+@router.post("/upload-batch", response_model=List[PhotoOut], status_code=201)
+def upload_photos_batch(event_id: str = Form(...), files: List[UploadFile] = File(...),
+                        admin_email: str = Depends(get_current_admin)):
+    if not 1 <= len(files) <= 4:
+        raise HTTPException(422, "Upload one to four photos")
+    event = db_service.get_event_by_id(event_id)
+    if not event:
+        raise HTTPException(404, "Unknown event")
+    result = []
     for file in files:
-        try:
-            content = await file.read()
-            if not content or len(content) < 100:
-                continue
-
-            # 1. Save raw image & thumbnail
-            image_url, thumbnail_url = storage_service.save_photo_and_thumbnail(content, file.filename or "photo.jpg")
-
-            # 2. Extract faces and 512-d embeddings
-            faces = ml_engine.extract_faces_and_embeddings(content)
-
-            # 3. Store in DB
-            photo_record = db_service.insert_photo_and_embeddings(
-                event_id=event_id,
-                image_url=image_url,
-                thumbnail_url=thumbnail_url,
-                faces=faces
-            )
-            processed_photos.append(photo_record)
-
-        except Exception as e:
-            print(f"[Upload Error] Failed to process photo {file.filename}: {e}")
-
-    return processed_photos
+        data = file.file.read(10 * 1024**2 + 1)
+        validate_image(data)
+        faces = ml_engine.extract_faces_and_embeddings(data) if settings.INDEX_CONSENT else []
+        raw, thumb = storage_service.save_photo_and_thumbnail(data, file.filename or "photo.jpg")
+        result.append(db_service.insert_photo_and_embeddings(event["id"], raw, thumb, faces))
+    return result
 
 
 @router.post("/match", response_model=MatchResponse)
-async def match_attendee_selfie(
+def match_attendee_selfie(
+    request: Request,
     event_id: str = Form(...),
     selfie: UploadFile = File(...)
 ):
@@ -70,7 +61,10 @@ async def match_attendee_selfie(
     Extracts 512-d embedding in-memory, DOES NOT save selfie to disk or DB,
     and performs Cosine Similarity Vector Search in database.
     """
-    content = await selfie.read()
+    event_id = event_access(request, event_id)
+    require_consent(request, event_id)
+    content = selfie.file.read(10 * 1024**2 + 1)
+    validate_image(content)
     if not content or len(content) < 100:
         raise HTTPException(status_code=400, detail="Invalid image file provided.")
 
@@ -99,53 +93,25 @@ async def match_attendee_selfie(
     )
 
 
-@router.get("/file/{filename:path}")
-@router.get("/raw/{filename:path}")
-async def get_photo_file(filename: str):
-    """
-    Direct high-speed photo streaming endpoint.
-    Safely retrieves the image bytes from Supabase Storage or local disk and streams them with caching.
-    """
-    clean_name = storage_service.extract_clean_filename(filename)
-    photo_bytes = storage_service.get_photo_bytes(clean_name)
-    if not photo_bytes:
-        raise HTTPException(status_code=404, detail="Photo not found")
-    
-    return Response(
-        content=photo_bytes,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "public, max-age=604800, immutable",
-            "Content-Type": "image/jpeg"
-        }
-    )
+def require_consent(request, event_id):
+    if not settings.INDEX_CONSENT or request.headers.get("x-biometric-consent") != "yes":
+        raise HTTPException(403, "Face search requires consent and enabled indexing")
+    if not db_service.get_event_settings(event_id).get("selfie_search_enabled"):
+        raise HTTPException(403, "Selfie search disabled")
 
-@router.get("/thumbnail/{filename:path}")
-async def get_thumbnail_file(filename: str):
-    """
-    Direct high-speed thumbnail streaming endpoint.
-    """
-    clean_name = storage_service.extract_clean_filename(filename)
-    photo_bytes = storage_service.get_photo_bytes(clean_name)
-    if not photo_bytes:
-        # Fallback to base photo if thumb not found
-        base_name = clean_name.replace("thumb_", "photo_")
-        photo_bytes = storage_service.get_photo_bytes(base_name)
 
-    if not photo_bytes:
-        raise HTTPException(status_code=404, detail="Thumbnail not found")
+@router.get("/file/{filename}")
+def get_photo_file(request: Request, filename: str):
+    name = storage_service.authorize(str(request.url))
+    content = storage_service.get_photo_bytes(name)
+    if not content:
+        raise HTTPException(404, "Photo unavailable")
+    import mimetypes
+    return Response(content, media_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
 
-    return Response(
-        content=photo_bytes,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "public, max-age=604800, immutable",
-            "Content-Type": "image/jpeg"
-        }
-    )
 
 @router.post("/download-zip")
-async def download_photos_zip(
+def download_photos_zip(
     photo_urls: List[str]
 ):
     """
@@ -154,20 +120,24 @@ async def download_photos_zip(
     if not photo_urls:
         raise HTTPException(status_code=400, detail="No photo URLs provided for download.")
     
-    if len(photo_urls) > 500:
-        raise HTTPException(status_code=400, detail="Too many photos requested. Max 500.")
+    if len(photo_urls) > 100:
+        raise HTTPException(status_code=400, detail="Too many photos requested. Max 100.")
 
+    photo_urls = [storage_service.authorize(url) for url in photo_urls]
     # Use SpooledTemporaryFile to spill to disk if > 10MB
     zip_buffer = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024)
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for idx, url in enumerate(photo_urls, 1):
-            try:
+    try:
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_STORED) as zf:
+            for idx, url in enumerate(photo_urls, 1):
                 photo_bytes = storage_service.get_photo_bytes(url)
-                if photo_bytes:
-                    zf.writestr(f"event_photo_{idx}.jpg", photo_bytes)
-            except Exception as e:
-                print(f"[ZIP Download Error] Failed to include photo {url}: {e}")
-
+                if not photo_bytes:
+                    raise HTTPException(404, "Photo unavailable. Refresh the gallery.")
+                if zip_buffer.tell() + len(photo_bytes) > 128 * 1024**2:
+                    raise HTTPException(413, "Select fewer photos. ZIP limit is 128 MiB.")
+                zf.writestr(f"event_photo_{idx}{os.path.splitext(url)[1]}", photo_bytes)
+    except Exception:
+        zip_buffer.close()
+        raise
     zip_buffer.seek(0)
     
     def file_iterator():

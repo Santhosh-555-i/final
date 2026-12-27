@@ -13,7 +13,7 @@ def test_real_match():
     # 1. Fetch user event
     event = db_service.get_event_by_code("SATOSH2005TH@GMAIL.COM")
     if not event:
-        event = db_service.get_event_by_code("SANTOSH2005TH@GMAIL.COM")
+        event = db_service.get_event_by_code(os.environ["TEST_EVENT_CODE"])
     if not event:
         event = db_service.get_all_events()[0]
 

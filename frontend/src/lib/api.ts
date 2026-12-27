@@ -10,6 +10,18 @@ export async function adminFetch(url: string, options: RequestInit = {}) {
   return fetch(url, { ...options, headers });
 }
 
+export function hasEventAccess(key: string) {
+  return Number(sessionStorage.getItem("event_expiry_" + key.toUpperCase())) > Date.now();
+}
+
+function eventFetch(key: string, url: string, options: RequestInit = {}) {
+  const headers = new Headers(options.headers);
+  const token = sessionStorage.getItem("event_ticket_" + key.toUpperCase());
+  if (token) headers.set("X-Event-Token", token);
+  if (url.endsWith("/search-face")) headers.set("X-Biometric-Consent", "yes");
+  return adminFetch(url, { ...options, headers });
+}
+
 export function getApiBaseUrl(): string {
   const envUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
   if (!envUrl || envUrl === "/api" || envUrl === "/api/") {
@@ -85,7 +97,7 @@ export interface PersonCluster {
     photo_id: string;
     image_url: string;
     thumbnail_url: string;
-    bounding_box?: any;
+    bounding_box?: MatchResult["bounding_box"];
     created_at?: string;
   }[];
 }
@@ -119,7 +131,7 @@ export interface AuditLogEntry {
   id: string;
   event_id?: string;
   action: string;
-  details: Record<string, any>;
+  details: Record<string, unknown>;
   timestamp: string;
 }
 
@@ -204,14 +216,14 @@ export function getFullImageUrl(url: string): string {
   return backend ? `${backend}/${trimmed}` : `/${trimmed}`;
 }
 
-export function parseApiErrorMessage(err: any, fallback: string): string {
+export function parseApiErrorMessage(err: {detail?: unknown; message?: unknown}, fallback: string): string {
   if (!err) return fallback;
   if (typeof err.detail === "string" && err.detail.trim()) {
     return err.detail.trim();
   }
   if (Array.isArray(err.detail) && err.detail.length > 0) {
     return err.detail
-      .map((d: any) => (typeof d === "object" ? d.msg || JSON.stringify(d) : String(d)))
+      .map((d: unknown) => (d && typeof d === "object" && "msg" in d ? d.msg || JSON.stringify(d) : String(d)))
       .join(", ");
   }
   if (typeof err.message === "string" && err.message.trim()) {
@@ -257,6 +269,10 @@ export async function verifyEventPassword(code: string, password?: string): Prom
     throw new Error(err.detail || "Incorrect event passcode");
   }
   const data = await res.json();
+  for (const key of [code, data.event_id, data.event_code]) {
+    sessionStorage.setItem("event_ticket_" + key.toUpperCase(), data.token);
+    sessionStorage.setItem("event_expiry_" + key.toUpperCase(), String(Date.now() + 890000));
+  }
   return data.success;
 }
 
@@ -274,14 +290,15 @@ export async function importGoogleDrive(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Failed to download photos from Google Drive. Please ensure the folder sharing is set to 'Anyone with the link can view' (Public).");
+    throw new Error(err.detail || "Failed to download photos from Google Drive. Check your Drive service account permissions.");
   }
   return await res.json();
 }
 
 export async function getEventByCode(code: string): Promise<EventData> {
   const cleanCode = decodeURIComponent(code).trim();
-  const res = await fetch(`${getApiBaseUrl()}/events/${encodeURIComponent(cleanCode)}`);
+  const url = getApiBaseUrl() + "/events/" + encodeURIComponent(cleanCode);
+  const res = hasEventAccess(cleanCode) ? await eventFetch(cleanCode, url) : await fetch(url);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Event not found");
@@ -291,17 +308,17 @@ export async function getEventByCode(code: string): Promise<EventData> {
 
 export async function getEventPhotos(code: string, limit = 100, offset = 0): Promise<PhotoData[]> {
   const cleanCode = decodeURIComponent(code).trim();
-  const res = await fetch(
+  const res = await eventFetch(cleanCode,
     `${getApiBaseUrl()}/events/${encodeURIComponent(cleanCode)}/photos?limit=${limit}&offset=${offset}`
   );
   if (!res.ok) {
-    return [];
+    throw new Error("Could not load photos. Unlock the event and retry.");
   }
   return await res.json();
 }
 
 export async function listEvents(): Promise<EventData[]> {
-  const res = await fetch(`${getApiBaseUrl()}/events`);
+  const res = await adminFetch(`${getApiBaseUrl()}/events`);
   if (!res.ok) {
     return [];
   }
@@ -324,7 +341,7 @@ export async function uploadBatchPhotos(
   onProgress?: (processed: number, total: number) => void
 ): Promise<PhotoData[]> {
   const total = files.length;
-  const BATCH_SIZE = 4;
+  const BATCH_SIZE = 1;
   const allResults: PhotoData[] = [];
 
   for (let i = 0; i < total; i += BATCH_SIZE) {
@@ -433,10 +450,12 @@ export async function searchFaceApi(
   selfieFile: File | Blob | string,
   threshold = 0.70
 ): Promise<MatchResponseData> {
-  let compressedSelfie: File;
+  if (!window.confirm("Allow EventLens to process your selfie for face matching in this event? Your selfie is not saved. Choose Cancel to browse without face matching.")) {
+    throw new Error("Face search canceled. You can browse the full gallery.");
+  }
   if (typeof selfieFile === "string") {
     // If base64 string or url
-    const res = await fetch(`${getApiBaseUrl()}/search-face`, {
+    const res = await eventFetch(eventIdOrCode, `${getApiBaseUrl()}/search-face`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -452,14 +471,14 @@ export async function searchFaceApi(
     return await res.json();
   }
 
-  compressedSelfie = await compressImage(selfieFile, 720, 0.85);
+  const compressedSelfie = await compressImage(selfieFile, 720, 0.85);
 
   const formData = new FormData();
   formData.append("event_id", eventIdOrCode.trim().toUpperCase());
   formData.append("threshold", String(threshold));
   formData.append("selfie", compressedSelfie);
 
-  const res = await fetch(`${getApiBaseUrl()}/search-face`, {
+  const res = await eventFetch(eventIdOrCode, `${getApiBaseUrl()}/search-face`, {
     method: "POST",
     body: formData,
   });
@@ -532,7 +551,7 @@ export async function downloadPhotosZip(photoUrls: string[]): Promise<void> {
 }
 
 export async function getEventClusters(eventId: string): Promise<PersonCluster[]> {
-  const res = await fetch(`${getApiBaseUrl()}/clusters/event/${encodeURIComponent(eventId)}`);
+  const res = await eventFetch(eventId, `${getApiBaseUrl()}/clusters/event/${encodeURIComponent(eventId)}`);
   if (!res.ok) {
     return [];
   }
@@ -586,7 +605,7 @@ export async function deletePersonBiometrics(clusterId: string): Promise<void> {
 }
 
 export async function createShareToken(eventId: string, photoIds: string[], expiryHours = 48): Promise<{ token: string; share_url: string; expires_at: string }> {
-  const res = await fetch(`${getApiBaseUrl()}/sharing/create`, {
+  const res = await eventFetch(eventId, `${getApiBaseUrl()}/sharing/create`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({

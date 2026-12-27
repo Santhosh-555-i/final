@@ -100,7 +100,7 @@ class GoogleDriveImporter:
                     continue
 
                 if u.startswith("http://") or u.startswith("https://"):
-                    direct_urls.add(u)
+                    raise ValueError("Only Google Drive IDs and links are supported")
 
             # Collection of targets to process: list of dicts {id, image_url, thumbnail_url, get_bytes_fn}
             work_items: List[Dict] = []
@@ -131,59 +131,8 @@ class GoogleDriveImporter:
                         "source": fid
                     })
 
-            # 3. Add direct URLs
-            for u in direct_urls:
-                u_fid, _ = google_drive_helper.extract_id(u)
-                if u_fid:
-                    work_items.append({
-                        "id": u_fid,
-                        "image_url": f"https://lh3.googleusercontent.com/d/{u_fid}=w2048",
-                        "thumbnail_url": f"https://lh3.googleusercontent.com/d/{u_fid}=w600",
-                        "type": "drive_id",
-                        "source": u_fid
-                    })
-                else:
-                    work_items.append({
-                        "id": str(uuid.uuid4()),
-                        "image_url": u,
-                        "thumbnail_url": u,
-                        "type": "direct_url",
-                        "source": u
-                    })
-
-            # 4. Fallback: If scraping returned 0 items from folder, use concurrent folder downloader
-            if not work_items and (folder_ids or file_ids):
-                for folder_id in folder_ids:
-                    f_paths = self._download_drive_folder(folder_id, clean_url, temp_dir)
-                    downloaded_image_paths.extend(f_paths)
-
-                for fid in file_ids:
-                    p = self._download_single_drive_file(fid, temp_dir)
-                    if p:
-                        downloaded_image_paths.append(p)
-
-                downloaded_image_paths = list(dict.fromkeys(downloaded_image_paths))
-                for p in downloaded_image_paths:
-                    # Extract file_id if present in filename
-                    f_match = re.search(r'drive_([a-zA-Z0-9_-]{20,})', p)
-                    if f_match:
-                        fid = f_match.group(1)
-                        img_u = f"https://lh3.googleusercontent.com/d/{fid}=w2048"
-                        thumb_u = f"https://lh3.googleusercontent.com/d/{fid}=w600"
-                    else:
-                        img_u = storage_service.resolve_image_url(os.path.basename(p), is_thumbnail=False)
-                        thumb_u = storage_service.resolve_image_url(os.path.basename(p), is_thumbnail=True)
-
-                    work_items.append({
-                        "id": str(uuid.uuid4()),
-                        "image_url": img_u,
-                        "thumbnail_url": thumb_u,
-                        "type": "local_path",
-                        "source": p
-                    })
-
             if not work_items:
-                err_msg = "Could not find accessible images in the provided Google Drive link. Please ensure folder sharing is set to 'Anyone with the link can view' (Public)."
+                err_msg = "Could not find accessible images in the provided Google Drive link. Check the service account permissions."
                 if task_id:
                     task_tracker.update_task(task_id, status="failed", error=err_msg, progress_message="Folder scan failed.")
                 return {
@@ -211,34 +160,19 @@ class GoogleDriveImporter:
 
             def _process_item(item: Dict) -> Optional[int]:
                 try:
-                    img_bytes = None
-                    item_type = item.get("type")
-                    source = item.get("source")
-
-                    if item_type == "drive_id":
-                        img_bytes = google_drive_helper.download_file_bytes(source)
-                    elif item_type == "direct_url":
-                        headers = {"User-Agent": "Mozilla/5.0"}
-                        resp = requests.get(source, timeout=12, headers=headers)
-                        if resp.status_code == 200:
-                            img_bytes = resp.content
-                    elif item_type == "local_path" and os.path.exists(source):
-                        with open(source, "rb") as f:
-                            img_bytes = f.read()
+                    key = str(uuid.uuid5(uuid.UUID(event_id), "drive:" + item["source"]))
+                    if db_service.owned_ids(event_id, [key]):
+                        return 0
+                    img_bytes = google_drive_helper.download_file_bytes(item["source"])
 
                     if not img_bytes or not GoogleDriveHelper.is_valid_image_bytes(img_bytes):
                         return None
 
-                    # Extract 512-d FaceNet embeddings directly in memory
-                    faces = ml_engine.extract_faces_and_embeddings(img_bytes)
-
-                    # Store in DB pointing to Google Drive CDN URLs (Zero Supabase storage used)
-                    db_service.insert_photo_and_embeddings(
-                        event_id=event_id,
-                        image_url=item["image_url"],
-                        thumbnail_url=item["thumbnail_url"],
-                        faces=faces
-                    )
+                    from app.routers.photos import validate_image
+                    validate_image(img_bytes)
+                    faces = ml_engine.extract_faces_and_embeddings(img_bytes) if settings.INDEX_CONSENT else []
+                    raw, thumb = storage_service.save_photo_and_thumbnail(img_bytes, "drive.jpg")
+                    db_service.insert_photo_and_embeddings(event_id, raw, thumb, faces, photo_id=key)
 
                     del img_bytes
                     return len(faces)
@@ -246,10 +180,9 @@ class GoogleDriveImporter:
                     print(f"[Drive Import Warning] Failed processing item {item.get('id')}: {item_err}")
                     return None
 
-            with ThreadPoolExecutor(max_workers=6, thread_name_prefix="drive_streamer") as executor:
-                futures = {executor.submit(_process_item, it): it for it in work_items}
-                for future in as_completed(futures):
-                    face_cnt = future.result()
+            for start in range(0, total_photos, 16):
+                for item in work_items[start:start + 16]:
+                    face_cnt = _process_item(item)
                     if face_cnt is not None:
                         imported_count += 1
                         total_faces += face_cnt
@@ -284,120 +217,16 @@ class GoogleDriveImporter:
                 "imported_count": imported_count,
                 "total_faces": total_faces,
                 "task_id": task_id,
-                "message": f"Successfully analyzed {imported_count} photos directly from Google Drive (0 MB Supabase storage used) and indexed {total_faces} face embeddings!"
+                "message": f"Successfully analyzed {imported_count} photos directly from Google Drive and indexed {total_faces} face embeddings!"
             }
 
         except Exception as ex:
             if task_id:
                 task_tracker.update_task(task_id, status="failed", error=str(ex), progress_message="Indexing error encountered.")
-            raise ex
+            raise
 
         finally:
             # Clean up any temporary files immediately
             shutil.rmtree(temp_dir, ignore_errors=True)
-
-    def _download_drive_folder(self, folder_id: str, folder_url: str, output_dir: str) -> List[str]:
-        """Downloads all images from a public Google Drive folder fast with concurrent streams & gdown fallback"""
-        results: List[str] = []
-
-        # Attempt 1: Direct concurrent scraping & stream download (sub-second)
-        try:
-            items = google_drive_helper.list_folder_files(folder_id)
-            if items:
-                print(f"[Drive Importer] Retrieved {len(items)} items from Drive Helper. Downloading concurrently...")
-                with ThreadPoolExecutor(max_workers=4) as executor:
-                    futures = {
-                        executor.submit(self._download_single_drive_file, item["id"], output_dir): item["id"]
-                        for item in items[:150]
-                    }
-                    for future in as_completed(futures):
-                        try:
-                            path = future.result()
-                            if path:
-                                results.append(path)
-                        except Exception:
-                            pass
-                if results:
-                    return results
-        except Exception as e:
-            print(f"[Drive Importer Scraper Notice] {e}")
-
-        # Attempt 2: gdown download_folder fallback
-        try:
-            import gdown
-            folder_out_dir = os.path.join(output_dir, f"folder_{folder_id}")
-            os.makedirs(folder_out_dir, exist_ok=True)
-            
-            # Try with URL
-            try:
-                gdown.download_folder(
-                    url=f"https://drive.google.com/drive/folders/{folder_id}", 
-                    output=folder_out_dir, 
-                    quiet=True, 
-                    use_cookies=True
-                )
-            except Exception:
-                gdown.download_folder(
-                    id=folder_id, 
-                    output=folder_out_dir, 
-                    quiet=True, 
-                    use_cookies=True
-                )
-            
-            for root, _, files in os.walk(folder_out_dir):
-                for file in files:
-                    ext = os.path.splitext(file)[1].lower()
-                    full_p = os.path.join(root, file)
-                    if ext in self.IMAGE_EXTENSIONS:
-                        results.append(full_p)
-                    else:
-                        # Check extensionless file
-                        try:
-                            if os.path.getsize(full_p) > 1000:
-                                with open(full_p, "rb") as test_f:
-                                    if GoogleDriveHelper.is_valid_image_bytes(test_f.read(1024)):
-                                        results.append(full_p)
-                        except Exception:
-                            pass
-        except Exception as e:
-            print(f"[Drive Importer Notice] gdown folder download attempt: {e}")
-
-        return results
-
-    def _download_single_drive_file(self, file_id: str, output_dir: str) -> Optional[str]:
-        """Downloads single file by Google Drive File ID fast with concurrent endpoints"""
-        dest_file = os.path.join(output_dir, f"drive_{file_id}.jpg")
-        if os.path.exists(dest_file) and os.path.getsize(dest_file) > 1000:
-            return dest_file
-
-        data = google_drive_helper.download_file_bytes(file_id)
-        if data and len(data) > 500:
-            with open(dest_file, "wb") as f:
-                f.write(data)
-            return dest_file
-
-        return None
-
-    def _download_direct_url(self, url: str, output_dir: str) -> Optional[str]:
-        """Downloads direct image URL fast (supports Dropbox, S3, Cloudinary, Imgur, etc.)"""
-        try:
-            # Handle Dropbox dl=0 -> dl=1
-            fetch_url = url
-            if "dropbox.com" in fetch_url and "dl=0" in fetch_url:
-                fetch_url = fetch_url.replace("dl=0", "dl=1")
-
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            }
-            resp = requests.get(fetch_url, timeout=12, headers=headers, allow_redirects=True)
-            if resp.status_code == 200 and GoogleDriveHelper.is_valid_image_bytes(resp.content):
-                filename = f"web_img_{abs(hash(url)) % 1000000}.jpg"
-                dest_file = os.path.join(output_dir, filename)
-                with open(dest_file, "wb") as f:
-                    f.write(resp.content)
-                return dest_file
-        except Exception as e:
-            print(f"[Drive Importer] Direct URL download error {url}: {e}")
-        return None
 
 drive_importer = GoogleDriveImporter()

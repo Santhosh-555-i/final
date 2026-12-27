@@ -16,13 +16,13 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
 }) => {
   const [scannerActive, setScannerActive] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  const scannerRef = useRef<any>(null);
+  const scannerRef = useRef<import("html5-qrcode").Html5QrcodeScanner>(null);
 
   useEffect(() => {
     if (!isOpen) return;
 
     let isMounted = true;
-    let html5QrcodeScanner: any = null;
+    let html5QrcodeScanner: import("html5-qrcode").Html5QrcodeScanner | null = null;
 
     const startScanner = async () => {
       try {
@@ -50,14 +50,14 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
               }
             }
           },
-          (error: any) => {
+          () => {
             // Ignore scan errors while actively searching
           }
         );
 
         scannerRef.current = html5QrcodeScanner;
         setScannerActive(true);
-      } catch (err: any) {
+      } catch (err) {
         console.error("QR Scanner Init Error:", err);
         setErrorMessage("Camera access restricted. Enter event code manually.");
       }
