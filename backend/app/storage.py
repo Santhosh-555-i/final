@@ -1,3 +1,7 @@
+import jwt
+import time
+from urllib.parse import urlsplit
+from fastapi import HTTPException
 import os
 import uuid
 import re
@@ -29,7 +33,7 @@ class StorageService:
             return
         try:
             # Check if bucket exists or create it
-            self.supabase.storage.create_bucket(self.bucket_name, options={"public": True})
+            self.supabase.storage.create_bucket(self.bucket_name, options={"public": False})
         except Exception:
             # Bucket likely already exists
             pass
@@ -46,43 +50,27 @@ class StorageService:
         clean = os.path.basename(clean)
         return clean
 
-    def resolve_image_url(self, url_or_path: str, is_thumbnail: bool = False, expires_in: int = 604800) -> str:
-        """
-        Resolves any stored photo path or URL into a valid production URL:
-        - If already a valid full https:// URL to Supabase or CDN, keeps it.
-        - If DB_MODE is supabase and path is legacy '/static/raw/photo_xyz.jpg', converts to Supabase URL.
-        - If DB_MODE is sqlite, ensures relative '/static/...' path.
-        """
-        if not url_or_path:
+    def resolve_image_url(self, url_or_path, is_thumbnail=False, expires_in=600):
+        name = self.extract_clean_filename(url_or_path)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+\.(?:jpg|jpeg|webp|png)", name, re.I):
             return "/placeholder.jpg"
+        token = jwt.encode({"object": name, "exp": int(time.time()) + min(600, expires_in)},
+                           settings.ADMIN_JWT_SECRET, algorithm="HS256")
+        return f"/api/photos/file/{name}?ticket={token}"
 
-        # If it's already an absolute URL
-        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-            return url_or_path
-
-        clean_filename = self.extract_clean_filename(url_or_path)
-        if not clean_filename:
-            return url_or_path
-
-        # If running in Supabase mode
-        if settings.DB_MODE == "supabase":
-            if self.supabase:
-                try:
-                    # Get public URL from Supabase bucket
-                    public_url = self.supabase.storage.from_(self.bucket_name).get_public_url(clean_filename)
-                    if public_url:
-                        return public_url
-                except Exception as e:
-                    print(f"[Storage Warning] Failed to get Supabase public URL for {clean_filename}: {e}")
-            
-            # Fallback to backend photo streaming endpoint
-            endpoint = "thumbnail" if (is_thumbnail or clean_filename.startswith("thumb_")) else "file"
-            return f"/api/photos/{endpoint}/{clean_filename}"
-
-        # SQLite / Local mode
-        if is_thumbnail or clean_filename.startswith("thumb_"):
-            return f"/static/thumbnails/{clean_filename}"
-        return f"/static/raw/{clean_filename}"
+    def authorize(self, url):
+        from urllib.parse import parse_qs
+        parts = urlsplit(url)
+        ticket = parse_qs(parts.query).get("ticket", [""])[0]
+        try:
+            claims = jwt.decode(ticket, settings.ADMIN_JWT_SECRET, algorithms=["HS256"],
+                                options={"require": ["exp", "object"]})
+        except jwt.PyJWTError:
+            raise HTTPException(403, "Expired or invalid photo link")
+        name = claims["object"]
+        if parts.path != "/api/photos/file/" + name:
+            raise HTTPException(403, "Invalid photo link")
+        return name
 
     def save_photo_and_thumbnail(self, image_bytes: bytes, filename: str) -> Tuple[str, str]:
         """
@@ -95,7 +83,7 @@ class StorageService:
 
         unique_id = str(uuid.uuid4())
         raw_filename = f"photo_{unique_id}{file_ext}"
-        thumb_filename = f"thumb_{unique_id}{file_ext}"
+        thumb_filename = f"thumb_{unique_id}.jpg"
 
         # Generate optimized thumbnail (400px JPEG)
         try:
@@ -124,32 +112,11 @@ class StorageService:
                     file_options={"content-type": "image/jpeg", "upsert": "true"}
                 )
 
-                raw_url = self.supabase.storage.from_(self.bucket_name).get_public_url(raw_filename)
-                thumb_url = self.supabase.storage.from_(self.bucket_name).get_public_url(thumb_filename)
-                
-                print(f"[Storage] Successfully uploaded photo {raw_filename} to Supabase bucket '{self.bucket_name}'")
-                return raw_url, thumb_url
-            except Exception as upload_err:
-                print(f"[Storage Error] Supabase upload error: {upload_err}. Attempting auto-recovery...")
-                try:
-                    self._ensure_bucket()
-                    self.supabase.storage.from_(self.bucket_name).upload(
-                        path=raw_filename,
-                        file=image_bytes,
-                        file_options={"content-type": "image/jpeg", "upsert": "true"}
-                    )
-                    self.supabase.storage.from_(self.bucket_name).upload(
-                        path=thumb_filename,
-                        file=thumb_bytes,
-                        file_options={"content-type": "image/jpeg", "upsert": "true"}
-                    )
-                    raw_url = self.supabase.storage.from_(self.bucket_name).get_public_url(raw_filename)
-                    thumb_url = self.supabase.storage.from_(self.bucket_name).get_public_url(thumb_filename)
-                    return raw_url, thumb_url
-                except Exception as retry_err:
-                    print(f"[Storage Error] Supabase retry failed: {retry_err}")
-                    # Fallback to backend streaming URL if direct CDN fails
-                    return f"/api/photos/file/{raw_filename}", f"/api/photos/thumbnail/{thumb_filename}"
+                return raw_filename, thumb_filename
+            except Exception as exc:
+                raise RuntimeError("Private storage upload failed") from exc
+        if settings.DB_MODE != "sqlite":
+            raise RuntimeError("Private storage unavailable")
 
         # 2. Local Filesystem Storage (for SQLite local development)
         os.makedirs(os.path.join(settings.LOCAL_STORAGE_DIR, "raw"), exist_ok=True)
@@ -176,33 +143,12 @@ class StorageService:
         if not url_or_path:
             return None
 
-        # 1. Check if Google Drive file ID or Google CDN URL
-        try:
-            from app.google_drive_api import google_drive_helper
-            fid, ftype = google_drive_helper.extract_id(url_or_path)
-            if fid:
-                g_data = google_drive_helper.download_file_bytes(fid)
-                if g_data and len(g_data) > 0:
-                    return g_data
-        except Exception:
-            pass
-
-        # 2. Direct HTTP fetch from full remote URL (Google Drive CDN, Cloudinary, S3, Dropbox, etc.)
-        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-            try:
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                }
-                resp = requests.get(url_or_path, timeout=12, headers=headers, allow_redirects=True)
-                if resp.status_code == 200 and len(resp.content) > 0:
-                    return resp.content
-            except Exception as http_err:
-                print(f"[Storage] Remote HTTP fetch error for {url_or_path}: {http_err}")
-
         clean_filename = self.extract_clean_filename(url_or_path)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+\.(?:jpg|jpeg|webp|png)", clean_filename, re.I):
+            return None
 
         # 3. Check local storage directory if file exists
-        if clean_filename:
+        if settings.DB_MODE == "sqlite":
             is_thumb = clean_filename.startswith("thumb_")
             sub_folder = "thumbnails" if is_thumb else "raw"
             local_file = os.path.join(settings.LOCAL_STORAGE_DIR, sub_folder, clean_filename)
@@ -223,16 +169,6 @@ class StorageService:
                 except Exception:
                     pass
 
-        # 5. Direct HTTP fetch from Supabase CDN public URL
-        if settings.SUPABASE_URL and clean_filename:
-            cdn_url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/public/{self.bucket_name}/{clean_filename}"
-            try:
-                resp = requests.get(cdn_url, timeout=10)
-                if resp.status_code == 200 and len(resp.content) > 0:
-                    return resp.content
-            except Exception:
-                pass
-
         return None
 
     def delete_photo_files(self, raw_url: str, thumb_url: str) -> None:
@@ -246,8 +182,10 @@ class StorageService:
                 if paths:
                     self.supabase.storage.from_(self.bucket_name).remove(paths)
             except Exception as e:
-                print(f"[Storage Error] Failed to delete from Supabase storage: {e}")
+                raise RuntimeError("Object deletion failed") from e
 
+        if settings.DB_MODE != "sqlite":
+            return
         # Clean local files if present
         for clean, folder in [(raw_clean, "raw"), (thumb_clean, "thumbnails")]:
             if clean:
@@ -255,7 +193,7 @@ class StorageService:
                 if os.path.exists(full):
                     try:
                         os.remove(full)
-                    except Exception:
+                    except FileNotFoundError:
                         pass
 
 storage_service = StorageService()

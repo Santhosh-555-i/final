@@ -51,7 +51,7 @@ export const PhotoMasonry: React.FC<PhotoMasonryProps> = ({
           Your Face is Not Clear or Your Photos Are Not Available
         </h3>
         <p className="text-sm text-[#c7c4d7] max-w-md mx-auto mb-6">
-          We couldn't detect matching photos in this event. Please ensure your face is clearly visible with good lighting and retry your selfie, or explore the complete gallery below!
+          We couldn&apos;t detect matching photos in this event. Please ensure your face is clearly visible with good lighting and retry your selfie, or explore the complete gallery below!
         </p>
 
         <div className="flex flex-wrap justify-center gap-3">
@@ -134,12 +134,7 @@ export const PhotoMasonry: React.FC<PhotoMasonryProps> = ({
                 loading="lazy"
                 decoding="async"
                 onError={(e) => {
-                  console.warn("[EventLens Diagnostic] Image failed to load:", {
-                    photo_id: photo.photo_id,
-                    requested_src: thumbUrl,
-                    raw_image_url: photo.image_url,
-                    raw_thumb_url: photo.thumbnail_url
-                  });
+                  e.currentTarget.alt = "Image unavailable. Refresh to renew access.";
                 }}
               />
 

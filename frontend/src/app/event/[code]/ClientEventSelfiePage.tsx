@@ -1,4 +1,5 @@
 "use client";
+import { hasEventAccess } from "@/lib/api";
 
 import React, { useState, useEffect, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -13,7 +14,7 @@ import { AiScanningOverlay } from "@/components/AiScanningOverlay";
 export default function ClientEventSelfiePage() {
   const params = useParams();
   const router = useRouter();
-  const rawParam = (params?.code as string) || "";
+  const rawParam = (typeof window !== "undefined" ? window.location.pathname.split("/")[2] : params?.code as string) || "";
   const eventCode = decodeURIComponent(rawParam).trim().toUpperCase();
 
   const [eventData, setEventData] = useState<EventData | null>(null);
@@ -41,7 +42,7 @@ export default function ClientEventSelfiePage() {
 
   // Load Event Info & check unlock state
   useEffect(() => {
-    setMounted(true);
+    queueMicrotask(() => setMounted(true));
     async function fetchEvent() {
       try {
         const lookup = eventCode || rawParam;
@@ -53,20 +54,20 @@ export default function ClientEventSelfiePage() {
           setIsUnlocked(true);
         } else {
           const unlockedSession = 
-            sessionStorage.getItem(`eventlens_unlocked_${eventCode}`) === "true" ||
-            sessionStorage.getItem(`eventlens_unlocked_${rawParam}`) === "true" ||
-            sessionStorage.getItem(`eventlens_unlocked_${data.id}`) === "true" ||
-            sessionStorage.getItem(`eventlens_unlocked_${data.event_code}`) === "true";
+            hasEventAccess(eventCode) ||
+            hasEventAccess(rawParam) ||
+            hasEventAccess(data.id) ||
+            hasEventAccess(data.event_code);
           setIsUnlocked(unlockedSession);
         }
-      } catch (err: any) {
+      } catch (err) {
         console.warn("Event fetch notice:", err);
         setErrorMessage("Could not load event data from server. Please check connection.");
       } finally {
         setLoadingEvent(false);
       }
     }
-    fetchEvent();
+    queueMicrotask(fetchEvent);
   }, [eventCode, rawParam]);
 
   // Handle Passcode Unlock
@@ -87,43 +88,41 @@ export default function ClientEventSelfiePage() {
         sessionStorage.setItem(`eventlens_unlocked_${eventData.event_code}`, "true");
       }
       setIsUnlocked(true);
-    } catch (err: any) {
-      setPasswordError(err.message || "Incorrect passcode. Please check and try again.");
+    } catch (err) {
+      setPasswordError((err instanceof Error ? err.message : "") || "Incorrect passcode. Please check and try again.");
     } finally {
       setVerifyingPassword(false);
     }
   };
 
   // Start Camera Feed
-  const startWebcam = async () => {
-    try {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-      }
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 720 }, height: { ideal: 720 }, facingMode: "user" },
-        audio: false,
-      });
-      setStream(mediaStream);
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream;
-      }
-      setUseCamera(true);
-      setErrorMessage("");
-    } catch (err) {
-      console.warn("Webcam access error:", err);
-      setUseCamera(false);
-    }
-  };
-
   useEffect(() => {
-    if (isUnlocked && useCamera && !capturedBlob) {
-      startWebcam();
-    }
-    return () => {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
+    if (!isUnlocked || !useCamera || capturedBlob) return;
+    let active = true;
+    let camera: MediaStream | undefined;
+    async function openCamera() {
+      try {
+        camera = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 720 }, height: { ideal: 720 }, facingMode: "user" },
+          audio: false,
+        });
+        if (!active) {
+          camera.getTracks().forEach(track => track.stop());
+          return;
+        }
+        setStream(camera);
+        if (videoRef.current) videoRef.current.srcObject = camera;
+        setErrorMessage("");
+      } catch {
+        if (!active) return;
+        setUseCamera(false);
+        setErrorMessage("Allow camera access in your browser over HTTPS, or upload a selfie.");
       }
+    }
+    void openCamera();
+    return () => {
+      active = false;
+      camera?.getTracks().forEach(track => track.stop());
     };
   }, [isUnlocked, useCamera, capturedBlob]);
 
@@ -214,7 +213,7 @@ export default function ClientEventSelfiePage() {
     setPreviewUrl(null);
     setErrorMessage("");
     setUseCamera(true);
-    startWebcam();
+    setUseCamera(true);
   };
 
   // File Upload Fallback with Automatic Mobile Compression
@@ -258,10 +257,10 @@ export default function ClientEventSelfiePage() {
       sessionStorage.setItem(`eventlens_matches_${rawParam}`, JSON.stringify(result));
       sessionStorage.setItem(`eventlens_matches_${encodeURIComponent(eventCode)}`, JSON.stringify(result));
 
-      router.push(`/event/${encodeURIComponent(eventCode)}/gallery?tab=selfie`);
-    } catch (err: any) {
+      window.location.assign(`/event/${encodeURIComponent(eventCode)}/gallery?tab=selfie`);
+    } catch (err) {
       console.error("Match error:", err);
-      setErrorMessage(err.message || "No face detected in selfie. Please ensure good lighting and try again.");
+      setErrorMessage((err instanceof Error ? err.message : "") || "No face detected in selfie. Please ensure good lighting and try again.");
     } finally {
       setIsScanning(false);
     }
@@ -364,7 +363,7 @@ export default function ClientEventSelfiePage() {
             {/* Quick Action: Browse Full Gallery or Find My Photos */}
             <div className="grid grid-cols-2 gap-3">
               <button
-                onClick={() => router.push(`/event/${eventCode}/gallery?tab=selfie`)}
+                onClick={() => window.location.assign(`/event/${eventCode}/gallery?tab=selfie`)}
                 className="p-4 rounded-2xl bg-[#131b2e]/80 border border-[#c0c1ff]/40 hover:border-[#c0c1ff] text-left transition-all group"
               >
                 <div className="flex items-center gap-2 text-xs font-bold text-[#c0c1ff] mb-1">
@@ -377,7 +376,7 @@ export default function ClientEventSelfiePage() {
               </button>
 
               <button
-                onClick={() => router.push(`/event/${eventCode}/gallery?tab=all`)}
+                onClick={() => window.location.assign(`/event/${eventCode}/gallery?tab=all`)}
                 className="p-4 rounded-2xl bg-[#131b2e]/50 border border-white/10 hover:border-white/30 text-left transition-all group"
               >
                 <div className="flex items-center gap-2 text-xs font-bold text-[#dae2fd] mb-1">

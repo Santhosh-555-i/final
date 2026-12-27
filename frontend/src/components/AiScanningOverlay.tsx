@@ -25,7 +25,7 @@ export const AiScanningOverlay: React.FC<AiScanningOverlayProps> = ({
 
   useEffect(() => {
     if (!isScanning) {
-      setCurrentStepIndex(0);
+      queueMicrotask(() => setCurrentStepIndex(0));
       return;
     }
 

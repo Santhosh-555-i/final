@@ -1,7 +1,7 @@
 import os
 import re
 import requests
-import gdown
+
 from PIL import Image
 
 def test_drive_helpers():
@@ -18,6 +18,7 @@ def test_drive_helpers():
     ]
     for u in test_urls:
         fid, ftype = google_drive_helper.extract_id(u)
+        assert fid and ftype in {"folder", "file", "id"}
         print(f"Extracted {u[:40]} -> ID: {fid}, Type: {ftype}")
 
 if __name__ == "__main__":

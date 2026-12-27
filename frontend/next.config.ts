@@ -16,12 +16,15 @@ const backendUrl = (
   .replace(/\/api$/, "");
 
 const nextConfig: NextConfig = {
+  output: process.env.NEXT_EXPORT === "true" ? "export" :
+    process.env.NEXT_OUTPUT_STANDALONE === "true" ? "standalone" : undefined,
   reactStrictMode: false,
   trailingSlash: false,
   images: {
     unoptimized: true,
   },
   async rewrites() {
+    if (process.env.NEXT_EXPORT === "true") return [];
     return [
       {
         source: "/api/:path*",
@@ -35,4 +38,5 @@ const nextConfig: NextConfig = {
   },
 };
 
+if (process.env.NEXT_EXPORT === "true") delete nextConfig.rewrites;
 export default nextConfig;

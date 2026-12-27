@@ -32,7 +32,7 @@ async def search_face_api(
     """
     Core High-Performance Facial Search Endpoint.
     Accepts selfie as multipart/form-data OR application/json base64 payload.
-    Uses multi-threaded worker threadpool to handle 50+ simultaneous users seamlessly.
+    Run detection outside the async request loop.
     """
     content_type = request.headers.get("content-type", "")
     target_event = event_id or event_code
@@ -57,12 +57,13 @@ async def search_face_api(
         if selfie:
             image_bytes = await selfie.read()
 
+    from app.routers.photos import validate_image, require_consent, event_access
     if not target_event:
-        events = await run_in_threadpool(db_service.get_all_events)
-        if events:
-            target_event = events[0]["id"]
-        else:
-            raise HTTPException(status_code=400, detail="Missing required event_id or event_code.")
+        raise HTTPException(422, "Specify an event")
+    target_event = await run_in_threadpool(event_access, request, target_event)
+    await run_in_threadpool(require_consent, request, target_event)
+    await run_in_threadpool(validate_image, image_bytes or b"")
+    target_threshold = settings.SIMILARITY_THRESHOLD
 
     if not image_bytes or len(image_bytes) < 100:
         raise HTTPException(status_code=400, detail="No selfie image data provided.")

@@ -1,4 +1,5 @@
 "use client";
+import { hasEventAccess } from "@/lib/api";
 
 import React, { useState, useEffect } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
@@ -22,9 +23,9 @@ export default function ClientEventGalleryPage() {
   const params = useParams();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const rawParam = (params?.code as string) || "";
+  const rawParam = (typeof window !== "undefined" ? window.location.pathname.split("/")[2] : params?.code as string) || "";
   const eventCode = decodeURIComponent(rawParam).trim().toUpperCase();
-  const initialTab = searchParams?.get("tab") === "all" ? "all" : searchParams?.get("tab") === "people" ? "people" : "selfie";
+  const initialTab = searchParams?.get("tab") === "selfie" ? "selfie" : searchParams?.get("tab") === "people" ? "people" : "all";
 
   const [activeTab, setActiveTab] = useState<"selfie" | "all" | "people">(initialTab);
   const [eventData, setEventData] = useState<EventData | null>(null);
@@ -36,6 +37,8 @@ export default function ClientEventGalleryPage() {
   const [clusterSearchQuery, setClusterSearchQuery] = useState("");
   const [selectedPhoto, setSelectedPhoto] = useState<MatchResult | null>(null);
   const [isZipping, setIsZipping] = useState(false);
+  const [pageError, setPageError] = useState("");
+  const [morePending, setMorePending] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Temporary Share Link Modal State
@@ -50,7 +53,7 @@ export default function ClientEventGalleryPage() {
   const [selectedPhotoUrls, setSelectedPhotoUrls] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    setMounted(true);
+    queueMicrotask(() => setMounted(true));
     async function initGallery() {
       try {
         const targetLookup = eventCode || rawParam;
@@ -60,12 +63,12 @@ export default function ClientEventGalleryPage() {
         // Verify password protection
         if (ev.is_protected) {
           const isUnlocked = 
-            sessionStorage.getItem(`eventlens_unlocked_${eventCode}`) === "true" ||
-            sessionStorage.getItem(`eventlens_unlocked_${rawParam}`) === "true" ||
-            sessionStorage.getItem(`eventlens_unlocked_${ev.id}`) === "true" ||
-            sessionStorage.getItem(`eventlens_unlocked_${ev.event_code}`) === "true";
+            hasEventAccess(eventCode) ||
+            hasEventAccess(rawParam) ||
+            hasEventAccess(ev.id) ||
+            hasEventAccess(ev.event_code);
           if (!isUnlocked) {
-            router.push(`/event/${encodeURIComponent(ev.event_code || eventCode)}`);
+            window.location.assign(`/event/${encodeURIComponent(ev.event_code || eventCode)}`);
             return;
           }
         }
@@ -98,25 +101,24 @@ export default function ClientEventGalleryPage() {
           const photos = await getEventPhotos(ev.id || eventCode);
           setAllPhotos(photos);
         } catch (err) {
-          console.warn("Could not load full event photos:", err);
+          setPageError("Unable to load the gallery. Refresh or unlock the event again.");
         }
 
         // 3. Fetch Google Photos style Person Clusters
         try {
-          const c = await getEventClusters(ev.id || eventCode);
-          setClusters(c);
+          if (initialTab === "people") setClusters(await getEventClusters(ev.id || eventCode));
         } catch (err) {
           console.warn("Could not load person clusters:", err);
         }
 
       } catch (err) {
-        console.warn("Gallery init error:", err);
+        setPageError("Gallery unavailable. Check your connection and invitation.");
       } finally {
         setLoading(false);
       }
     }
 
-    initGallery();
+    queueMicrotask(initGallery);
   }, [eventCode, rawParam, initialTab, router]);
 
   // Download All Matched Photos (.ZIP)
@@ -139,6 +141,31 @@ export default function ClientEventGalleryPage() {
       setIsZipping(false);
     }
   };
+
+  useEffect(() => {
+    if (activeTab !== "people" || !eventData || initialTab === "people") return;
+    let active = true;
+    getEventClusters(eventData.id).then(items => {
+      if (active) setClusters(items);
+    }).catch(() => {
+      if (active) setPageError("People could not be loaded.");
+    });
+    return () => { active = false; };
+  }, [activeTab, eventData, initialTab]);
+
+  async function loadMore() {
+    if (!eventData || morePending) return;
+    setMorePending(true);
+    try {
+      const page = await getEventPhotos(eventData.id, 100, allPhotos.length);
+      setAllPhotos(previous => previous.concat(page));
+      setPageError("");
+    } catch {
+      setPageError("Could not load more photos. Unlock the event again if your session expired.");
+    } finally {
+      setMorePending(false);
+    }
+  }
 
   // Download All Event Photos (.ZIP)
   const handleDownloadAllEventPhotosZip = async () => {
@@ -243,8 +270,8 @@ export default function ClientEventGalleryPage() {
       const fullUrl = `${window.location.origin}${res.share_url}`;
       setGeneratedShareUrl(fullUrl);
       setShareModalOpen(true);
-    } catch (err: any) {
-      alert("Failed to generate sharing link: " + err.message);
+    } catch (err) {
+      alert("Failed to generate sharing link: " + (err instanceof Error ? err.message : ""));
     } finally {
       setCreatingShareLink(false);
     }
@@ -311,7 +338,7 @@ export default function ClientEventGalleryPage() {
           <div>
             <div className="flex items-center gap-2 mb-1">
               <button
-                onClick={() => router.push(`/event/${encodeURIComponent(eventCode)}`)}
+                onClick={() => window.location.assign(`/event/${encodeURIComponent(eventCode)}`)}
                 className="text-xs font-medium text-[#c0c1ff] hover:underline flex items-center gap-1"
               >
                 <ArrowLeft className="w-3.5 h-3.5" /> Back to Scanner
@@ -400,7 +427,7 @@ export default function ClientEventGalleryPage() {
             {!isSelectMode && (
               <>
                 <button
-                  onClick={() => router.push(`/event/${encodeURIComponent(eventCode)}`)}
+                  onClick={() => window.location.assign(`/event/${encodeURIComponent(eventCode)}`)}
                   className="bg-white/5 hover:bg-white/10 text-white font-medium text-xs px-3.5 py-2.5 rounded-xl border border-white/10 transition-colors flex items-center gap-1.5"
                 >
                   <RefreshCw className="w-3.5 h-3.5 text-[#7bd0ff]" /> Retake Selfie
@@ -611,11 +638,19 @@ export default function ClientEventGalleryPage() {
             selectedPhotoUrls={selectedPhotoUrls}
             onToggleSelect={(url) => togglePhotoSelection(url)}
             onSwitchToAllPhotos={() => setActiveTab("all")}
-            onRetakeSelfie={() => router.push(`/event/${encodeURIComponent(eventCode)}`)}
+            onRetakeSelfie={() => window.location.assign(`/event/${encodeURIComponent(eventCode)}`)}
             totalGalleryCount={allPhotos.length}
           />
         )}
       </div>
+
+      {pageError && <div role="alert" className="text-center text-sm text-white">
+        {pageError} <button className="underline" onClick={() => window.location.reload()}>Retry</button>
+      </div>}
+      {activeTab === "all" && eventData && allPhotos.length < eventData.photo_count &&
+        <button className="rounded-xl p-3 bg-white/10 mx-auto" disabled={morePending} onClick={loadMore}>
+          {morePending ? "Loading…" : "Load more photos"} ({allPhotos.length} / {eventData.photo_count})
+        </button>}
 
       {/* Share Link Modal */}
       {shareModalOpen && (

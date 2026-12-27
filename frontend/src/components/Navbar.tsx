@@ -9,10 +9,10 @@ export const Navbar: React.FC = () => {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
-    setMounted(true);
+    queueMicrotask(() => setMounted(true));
     const email = sessionStorage.getItem("eventlens_admin_email");
     if (email) {
-      setAdminEmail(email);
+      queueMicrotask(() => setAdminEmail(email));
     }
   }, []);
 

@@ -42,34 +42,28 @@ class Settings:
         ]
     
     # Local Storage fallback directory (Only for local/sqlite)
-    BASE_DIR: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    BASE_DIR: str = os.getenv("EVENTLENS_DATA_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     LOCAL_STORAGE_DIR: str = os.path.join(BASE_DIR, "storage_data")
     
     # Vector Search Threshold (Calibrated for 70%+ match accuracy)
     SIMILARITY_THRESHOLD: float = float(os.getenv("SIMILARITY_THRESHOLD", "0.70"))
 
     # Admin Authentication
-    ADMIN_EMAIL: str = os.getenv("ADMIN_EMAIL", "santosh2005th@gmail.com")
-    ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "admin@veltraxx2026")
-    ADMIN_JWT_SECRET: str = os.getenv("ADMIN_JWT_SECRET", "eventlens-production-jwt-secret-key-replace-in-env") or os.getenv("JWT_SECRET", "eventlens-production-jwt-secret-key-replace-in-env")
-    
+    ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip()
+    ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+    ADMIN_JWT_SECRET = os.getenv("ADMIN_JWT_SECRET", "")
+    INDEX_CONSENT = os.getenv("INDEX_CONSENT") == "confirmed"
+
     def validate_production(self):
+        if not self.ADMIN_EMAIL or len(self.ADMIN_PASSWORD) < 16 or len(self.ADMIN_JWT_SECRET) < 32:
+            raise RuntimeError("Configure ADMIN_EMAIL, ADMIN_PASSWORD (16+) and ADMIN_JWT_SECRET (32+)")
+        if "*" in self.CORS_ORIGINS:
+            raise RuntimeError("Explicit CORS origins required")
         if self.DB_MODE == "supabase":
-            if not self.SUPABASE_URL or not self.SUPABASE_SERVICE_ROLE_KEY:
-                print("[Config Warning] SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set. Supabase features will require valid credentials.")
-            if not self.ADMIN_EMAIL:
-                self.ADMIN_EMAIL = "santosh2005th@gmail.com"
-            if not self.ADMIN_PASSWORD:
-                self.ADMIN_PASSWORD = "admin@veltraxx2026"
-            if not self.ADMIN_JWT_SECRET:
-                self.ADMIN_JWT_SECRET = "eventlens-production-jwt-secret-key-replace-in-env"
-        elif self.DB_MODE == "sqlite":
-            if not self.ADMIN_EMAIL:
-                self.ADMIN_EMAIL = "santosh2005th@gmail.com"
-            if not self.ADMIN_PASSWORD:
-                self.ADMIN_PASSWORD = "admin@veltraxx2026"
-            if not self.ADMIN_JWT_SECRET:
-                self.ADMIN_JWT_SECRET = "local-dev-secret-do-not-use-in-prod"
+            if not self.SUPABASE_URL or not self.SUPABASE_SERVICE_ROLE_KEY or not os.getenv("CORS_ORIGINS"):
+                raise RuntimeError("Missing Supabase or CORS configuration")
+        elif os.getenv("RENDER"):
+            raise RuntimeError("Render requires Supabase")
 
 settings = Settings()
 settings.validate_production()

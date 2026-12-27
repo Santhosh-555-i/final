@@ -26,12 +26,15 @@ class SyncTaskTracker:
             "created_at": now_str,
             "updated_at": now_str
         }
+        if len(self._memory_tasks) >= 256:
+            self._memory_tasks.pop(next(iter(self._memory_tasks)))
         self._memory_tasks[task_id] = task_record
 
         if settings.DB_MODE == "supabase":
             try:
                 db_service.supabase.table("sync_jobs").insert({
                     "id": task_id,
+                    "event_id": event_id,
                     "status": "pending",
                     "total_files": 0,
                     "processed_files": 0,

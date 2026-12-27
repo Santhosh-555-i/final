@@ -1,12 +1,15 @@
 services:
   - type: web
-    name: eventlens-backend
-    env: docker
+    name: eventlens-api
+    runtime: docker
     dockerContext: .
     dockerfilePath: ./Dockerfile
     plan: free
     healthCheckPath: /api/health
+    autoDeploy: false
     envVars:
+      - key: INDEX_CONSENT
+        value: disabled
       - key: DB_MODE
         value: "supabase"
       - key: SUPABASE_URL
@@ -20,6 +23,6 @@ services:
       - key: ADMIN_JWT_SECRET
         sync: false
       - key: SIMILARITY_THRESHOLD
-        value: "0.68"
+        value: "0.70"
       - key: CORS_ORIGINS
         sync: false

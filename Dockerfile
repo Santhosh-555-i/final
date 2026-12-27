@@ -1,35 +1,21 @@
-# Production Dockerfile for EventLens AI Backend on Render / Railway / Docker
-FROM python:3.10-slim
+FROM node:22-alpine AS ui
+WORKDIR /ui
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ .
+ENV NEXT_EXPORT=true NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-ENV PORT=8000
-
+FROM python:3.12-slim
 WORKDIR /app
-
-# Install minimal OS dependencies for OpenCV headless and curl
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements
-COPY backend/requirements.txt backend/requirements-cpu.txt /app/
-
-# Install pip tooling, CPU-optimized torch, and dependencies
-RUN pip install --no-cache-dir -U pip setuptools wheel && \
-    pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
-    pip install --no-cache-dir -r requirements.txt
-
-# Pre-download and cache FaceNet (VGGFace2) weights into Docker layer to ensure instant startup
-RUN python -c "from facenet_pytorch import InceptionResnetV1; InceptionResnetV1(pretrained='vggface2').eval()"
-
-# Copy backend application source code
-COPY backend/ /app/
-
-# Ensure storage directories exist
-RUN mkdir -p /app/storage_data/raw /app/storage_data/thumbnails
-
-EXPOSE 8000
-
-# Run with dynamic PORT support for Render
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+COPY backend/requirements-web.txt .
+RUN pip install --no-cache-dir -r requirements-web.txt
+COPY backend/app ./app
+COPY backend/models ./models
+RUN useradd --create-home eventlens && mkdir -p /app/data && chown eventlens /app/data
+ENV EVENTLENS_DATA_DIR=/app/data
+COPY backend/web.py .
+COPY --from=ui /ui/out ./public
+USER eventlens
+CMD ["sh","-c","exec uvicorn web:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --no-access-log"]

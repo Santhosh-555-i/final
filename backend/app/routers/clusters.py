@@ -1,3 +1,5 @@
+from fastapi import Request
+from app.routers.auth import event_access
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional
@@ -23,7 +25,8 @@ class SplitFaceRequest(BaseModel):
     new_person_name: str
 
 @router.get("/event/{event_id}")
-def get_event_clusters(event_id: str):
+def get_event_clusters(request: Request, event_id: str):
+    event_id = event_access(request, event_id)
     """
     Returns discovered people clusters for an event.
     Automatically runs agglomerative face clustering if none exist yet.
@@ -66,6 +69,8 @@ def merge_clusters(req: MergeClusterRequest, admin_email: str = Depends(get_curr
         clustering_engine.merge_clusters(req.target_cluster_id, req.source_cluster_id)
         db_service.log_audit_action(None, "MERGE_CLUSTERS", {"target": req.target_cluster_id, "source": req.source_cluster_id})
         return {"success": True, "message": "Clusters merged successfully"}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -86,6 +91,7 @@ def delete_person_biometrics(cluster_id: str, admin_email: str = Depends(get_cur
     Deletes all biometric face embeddings for a specific person cluster (GDPR compliance).
     """
     try:
+        db_service.invalidate_event_cache()
         clustering_engine.delete_person_biometrics(cluster_id)
         db_service.log_audit_action(None, "DELETE_PERSON_BIOMETRICS", {"cluster_id": cluster_id})
         return {"success": True, "message": "Biometric data for person deleted successfully"}

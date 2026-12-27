@@ -8,3 +8,5 @@ export default function GalleryPage() {
     </Suspense>
   );
 }
+
+export function generateStaticParams() { return [{ code: "EVENT" }]; }

@@ -185,10 +185,12 @@ class GoogleDriveHelper:
                 from googleapiclient.http import MediaIoBaseDownload
                 request = self.drive_service.files().get_media(fileId=file_id)
                 fh = io.BytesIO()
-                downloader = MediaIoBaseDownload(fh, request)
+                downloader = MediaIoBaseDownload(fh, request, chunksize=262144)
                 done = False
                 while not done:
                     _, done = downloader.next_chunk()
+                    if fh.tell() > 10 * 1024**2:
+                        return None
                 data = fh.getvalue()
                 if self.is_valid_image_bytes(data):
                     return data
@@ -213,47 +215,18 @@ class GoogleDriveHelper:
 
         for ep in direct_endpoints:
             try:
-                r = session.get(ep, headers=headers, timeout=10, allow_redirects=True)
-                if r.status_code == 200 and self.is_valid_image_bytes(r.content):
-                    return r.content
-
-                # Check if Google returned a virus scan confirmation page
-                if r.status_code == 200 and b'confirm=' in r.content:
-                    confirm_token_match = re.search(r'confirm=([0-9a-zA-Z_-]+)', r.text)
-                    if confirm_token_match:
-                        token = confirm_token_match.group(1)
-                        confirm_url = f"https://drive.google.com/uc?export=download&confirm={token}&id={file_id}"
-                        r2 = session.get(confirm_url, headers=headers, timeout=12, allow_redirects=True)
-                        if r2.status_code == 200 and self.is_valid_image_bytes(r2.content):
-                            return r2.content
-            except Exception:
+                with session.get(ep, headers=headers, timeout=10, stream=True) as response:
+                    if response.status_code != 200:
+                        continue
+                    data = bytearray()
+                    for block in response.iter_content(65536):
+                        if len(data) + len(block) > 10 * 1024**2:
+                            return None
+                        data.extend(block)
+                    if self.is_valid_image_bytes(bytes(data)):
+                        return bytes(data)
+            except requests.RequestException:
                 continue
-
-        # Method 3: Fallback to gdown with fuzzy download
-        try:
-            import gdown
-            import tempfile
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
-                tmp_path = tmp.name
-
-            out = gdown.download(
-                id=file_id, 
-                output=tmp_path, 
-                quiet=True, 
-                fuzzy=True,
-                use_cookies=True
-            )
-            if out and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 500:
-                with open(tmp_path, "rb") as f:
-                    data = f.read()
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
-                if self.is_valid_image_bytes(data):
-                    return data
-        except Exception:
-            pass
 
         return None
 

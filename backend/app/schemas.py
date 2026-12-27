@@ -22,6 +22,9 @@ class VerifyPasswordRequest(BaseModel):
     password: str
 
 class VerifyPasswordResponse(BaseModel):
+    token: str
+    event_id: str
+    event_code: str
     success: bool
     message: str
 
@@ -57,7 +60,7 @@ class MatchResponse(BaseModel):
 
 class AdminLoginRequest(BaseModel):
     email: str = Field(..., json_schema_extra={"example": "admin@example.com"})
-    password: Optional[str] = Field("admin123", json_schema_extra={"example": "admin123"})
+    password: str = Field(min_length=1, max_length=256)
 
 class AdminLoginResponse(BaseModel):
     success: bool

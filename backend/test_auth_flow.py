@@ -23,8 +23,8 @@ mock_supabase = MagicMock()
 with patch.dict(os.environ, {
     "DB_MODE": "sqlite",
     "ADMIN_EMAIL": "test_admin@example.com",
-    "ADMIN_PASSWORD": "test_pass_123",
-    "ADMIN_JWT_SECRET": "test-jwt-secret-for-unit-tests-only-32chars",
+    "ADMIN_PASSWORD": __import__("secrets").token_hex(24),
+    "ADMIN_JWT_SECRET": __import__("secrets").token_hex(32),
 }):
     from fastapi.testclient import TestClient
     from app.main import app
@@ -32,8 +32,8 @@ with patch.dict(os.environ, {
 client = TestClient(app)
 
 ADMIN_EMAIL = "test_admin@example.com"
-ADMIN_PASSWORD = "test_pass_123"
-JWT_SECRET = "test-jwt-secret-for-unit-tests-only-32chars"
+ADMIN_PASSWORD = __import__("secrets").token_hex(32)
+JWT_SECRET = __import__("secrets").token_hex(32)
 
 
 class TestAdminLoginEndpoint(unittest.TestCase):
@@ -71,14 +71,14 @@ class TestAdminLoginEndpoint(unittest.TestCase):
             })
         self.assertEqual(resp.status_code, 401, resp.text)
 
-    def test_login_wrong_email_returns_403(self):
+    def test_login_wrong_email_returns_401(self):
         """Wrong email is rejected with 403."""
         with self._patch_settings():
             resp = client.post("/api/auth/login", json={
                 "email": "wrong@example.com",
                 "password": ADMIN_PASSWORD,
             })
-        self.assertEqual(resp.status_code, 403, resp.text)
+        self.assertEqual(resp.status_code, 401, resp.text)
 
     def test_login_email_case_insensitive(self):
         """Email comparison must be case-insensitive (matches backend behavior)."""
@@ -148,6 +148,7 @@ class TestAuthenticatedEndpoints(unittest.TestCase):
         with self._patch_settings():
             resp = client.post("/api/events/create", json={
                 "title": "Unit Test Event",
+                "password": ADMIN_PASSWORD,
                 "event_code": unique_code
             }, headers={
                 "Authorization": f"Bearer {token}"

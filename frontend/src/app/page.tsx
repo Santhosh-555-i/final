@@ -7,7 +7,8 @@ import {
   MapPin, Sparkles, Image as ImageIcon, ShieldCheck, 
   Camera, Eye, Search, AlertCircle, RefreshCw, Layers
 } from "lucide-react";
-import { QrScannerModal } from "@/components/QrScannerModal";
+import dynamic from "next/dynamic";
+const QrScannerModal = dynamic(() => import("@/components/QrScannerModal").then(m => m.QrScannerModal), { ssr: false });
 import { listEvents, getEventByCode, verifyEventPassword, EventData, getFullImageUrl } from "@/lib/api";
 
 export default function LandingPage() {
@@ -37,7 +38,7 @@ export default function LandingPage() {
     try {
       const data = await listEvents();
       setEvents(data && data.length > 0 ? data : []);
-    } catch (err: any) {
+    } catch (err) {
       console.warn("Could not fetch events list:", err);
       setEvents([]);
     } finally {
@@ -46,15 +47,15 @@ export default function LandingPage() {
   };
 
   useEffect(() => {
-    setMounted(true);
-    loadAllEvents();
+    queueMicrotask(() => setMounted(true));
+    queueMicrotask(loadAllEvents);
   }, []);
 
   // Handle Direct Event Entry by Name or Code + Optional Password
   const handleEnterEvent = async (targetIdentifier?: string, targetDestination: "selfie" | "gallery" = "selfie") => {
     const rawIdentifier = (targetIdentifier || eventNameOrCodeInput).trim();
     if (!rawIdentifier) {
-      setErrorMsg("Please enter an Event Name or Event Code");
+      setErrorMsg("Please enter an Event Code");
       return;
     }
 
@@ -74,8 +75,8 @@ export default function LandingPage() {
             sessionStorage.setItem(`eventlens_unlocked_${actualCode}`, "true");
             sessionStorage.setItem(`eventlens_unlocked_${resolvedEvent.id}`, "true");
             sessionStorage.setItem(`eventlens_unlocked_${encodeURIComponent(actualCode)}`, "true");
-          } catch (passErr: any) {
-            setErrorMsg(passErr.message || "Incorrect event passcode. Please try again.");
+          } catch (passErr) {
+            setErrorMsg((passErr instanceof Error ? passErr.message : "") || "Incorrect event passcode. Please try again.");
             setIsSubmitting(false);
             return;
           }
@@ -84,12 +85,12 @@ export default function LandingPage() {
 
       // 3. Navigate to target destination
       if (targetDestination === "gallery") {
-        router.push(`/event/${encodeURIComponent(actualCode)}/gallery`);
+        window.location.assign(`/event/${encodeURIComponent(actualCode)}/gallery`);
       } else {
-        router.push(`/event/${encodeURIComponent(actualCode)}`);
+        window.location.assign(`/event/${encodeURIComponent(actualCode)}`);
       }
-    } catch (err: any) {
-      setErrorMsg(`Event "${rawIdentifier}" not found. Please check the name or code.`);
+    } catch (err) {
+      setErrorMsg(`Event "${rawIdentifier}" not found. Please check the code.`);
     } finally {
       setIsSubmitting(false);
     }
@@ -131,7 +132,7 @@ export default function LandingPage() {
           </h1>
 
           <p className="text-lg md:text-xl text-[#c7c4d7] max-w-2xl mb-10 leading-relaxed font-normal">
-            Type your event name or passcode to instantly see your photos, or take a quick selfie to discover all pictures featuring you.
+            Enter your event code and passcode to instantly see your photos, or take a quick selfie to discover all pictures featuring you.
           </p>
 
           {/* Unified Access Card */}
@@ -151,7 +152,7 @@ export default function LandingPage() {
                   type="text"
                   value={eventNameOrCodeInput}
                   onChange={(e) => setEventNameOrCodeInput(e.target.value)}
-                  placeholder="Enter Event Name or Code (e.g. Wedding, Demo, SA)"
+                  placeholder="Enter your invitation code"
                   className="w-full bg-[#131b2e]/90 border border-white/15 rounded-2xl py-3.5 pl-12 pr-4 text-white focus:outline-none focus:border-[#c0c1ff] focus:ring-2 focus:ring-[#8083ff]/40 font-medium placeholder:text-[#908fa0]/70 transition-all text-sm sm:text-base tracking-wide"
                 />
               </div>
@@ -163,7 +164,7 @@ export default function LandingPage() {
                   type="password"
                   value={eventPasswordInput}
                   onChange={(e) => setEventPasswordInput(e.target.value)}
-                  placeholder="Event Password (Leave blank if public)"
+                  placeholder="Event password"
                   className="w-full bg-[#131b2e]/90 border border-white/15 rounded-2xl py-3.5 pl-12 pr-4 text-white focus:outline-none focus:border-[#c0c1ff] focus:ring-2 focus:ring-[#8083ff]/40 font-medium placeholder:text-[#908fa0]/70 transition-all text-sm sm:text-base"
                 />
               </div>
@@ -342,12 +343,12 @@ export default function LandingPage() {
                 <ImageIcon className="w-7 h-7 text-[#7bd0ff]" />
               </div>
               <h4 className="text-base font-bold text-white mb-1">
-                {searchFilter ? `No events matching "${searchFilter}"` : "No Events Created Yet"}
+                {searchFilter ? `No events matching "${searchFilter}"` : "Private events"}
               </h4>
               <p className="text-xs text-[#908fa0] mb-4">
                 {searchFilter
                   ? "Try searching for a different event name or clear the filter."
-                  : "Create an event and upload photos in the Admin Dashboard to see them live here."}
+                  : "Enter your invitation code above or scan the event QR code."}
               </p>
               {!searchFilter && (
                 <a

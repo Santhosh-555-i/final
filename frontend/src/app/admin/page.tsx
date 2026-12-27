@@ -23,7 +23,7 @@ import {
   SyncTaskStatus, AdminStatsData
 } from "@/lib/api";
 
-const DESIGNATED_ADMIN_EMAIL = "santosh2005th@gmail.com";
+const DESIGNATED_ADMIN_EMAIL = "Configured administrator";
 
 export default function AdminDashboardPage() {
   // Mounted State
@@ -41,7 +41,7 @@ export default function AdminDashboardPage() {
   const [events, setEvents] = useState<EventData[]>([]);
 
   useEffect(() => {
-    setMounted(true);
+    queueMicrotask(() => setMounted(true));
   }, []);
   const [selectedEvent, setSelectedEvent] = useState<EventData | null>(null);
   const [deletingEventId, setDeletingEventId] = useState<string | null>(null);
@@ -117,11 +117,12 @@ export default function AdminDashboardPage() {
     const storedToken = sessionStorage.getItem("eventlens_admin_token");
     if (
       storedEmail &&
-      storedToken &&
-      storedEmail.toLowerCase() === DESIGNATED_ADMIN_EMAIL.toLowerCase()
+      storedToken
     ) {
-      setIsAdminLoggedIn(true);
-      setAdminEmailDisplay(storedEmail);
+      queueMicrotask(() => {
+        setIsAdminLoggedIn(true);
+        setAdminEmailDisplay(storedEmail);
+      });
     } else {
       // Clean up any stale partial session
       sessionStorage.removeItem("eventlens_admin_email");
@@ -191,12 +192,13 @@ export default function AdminDashboardPage() {
 
   useEffect(() => {
     if (isAdminLoggedIn) {
-      fetchEventsList();
+      queueMicrotask(fetchEventsList);
     }
   }, [isAdminLoggedIn]);
 
   useEffect(() => {
     if (selectedEvent) {
+      const timer = setTimeout(() => {
       setDriveUrlInput(selectedEvent.drive_link || "");
       setDriveImportMsg("");
       setDriveImportError("");
@@ -204,6 +206,8 @@ export default function AdminDashboardPage() {
       fetchEventPhotos(selectedEvent.event_code);
       fetchClusters(selectedEvent.id);
       fetchSettingsAndLogs(selectedEvent.id);
+      }, 0);
+      return () => clearTimeout(timer);
     }
   }, [selectedEvent?.id]);
 
@@ -221,8 +225,8 @@ export default function AdminDashboardPage() {
       sessionStorage.setItem("eventlens_admin_token", res.token);
       setAdminEmailDisplay(res.email);
       setIsAdminLoggedIn(true);
-    } catch (err: any) {
-      setLoginError(err.message || "Failed to authenticate administrator");
+    } catch (err) {
+      setLoginError((err instanceof Error ? err.message : "") || "Failed to authenticate administrator");
     } finally {
       setIsLoggingIn(false);
     }
@@ -259,8 +263,8 @@ export default function AdminDashboardPage() {
       setNewPassword("");
       setNewDriveLink("");
       setUploadMode("photos");
-    } catch (err: any) {
-      setCreateError(err.message || "Failed to create event");
+    } catch (err) {
+      setCreateError((err instanceof Error ? err.message : "") || "Failed to create event");
     } finally {
       setCreatingEvent(false);
     }
@@ -281,8 +285,8 @@ export default function AdminDashboardPage() {
         setSelectedEvent(remaining.length > 0 ? remaining[0] : null);
       }
       alert(`Event "${eventTitle}" was deleted successfully.`);
-    } catch (err: any) {
-      alert("Failed to delete event: " + (err.message || "Unknown error"));
+    } catch (err) {
+      alert("Failed to delete event: " + ((err instanceof Error ? err.message : "") || "Unknown error"));
     } finally {
       setDeletingEventId(null);
     }
@@ -344,9 +348,9 @@ export default function AdminDashboardPage() {
           }
         }, 3500);
       }
-    } catch (err: any) {
+    } catch (err) {
       setIsDriveImporting(false);
-      setDriveImportError(err.message || "Failed to initiate Google Drive sync.");
+      setDriveImportError((err instanceof Error ? err.message : "") || "Failed to initiate Google Drive sync.");
     }
   };
 
@@ -361,8 +365,8 @@ export default function AdminDashboardPage() {
       fetchEventPhotos(selectedEvent.event_code);
       fetchClusters(selectedEvent.id);
       fetchEventStats(selectedEvent.id);
-    } catch (err: any) {
-      alert("Face indexing failed: " + err.message);
+    } catch (err) {
+      alert("Face indexing failed: " + (err instanceof Error ? err.message : ""));
     } finally {
       setIsIndexingFaces(false);
     }
@@ -388,8 +392,8 @@ export default function AdminDashboardPage() {
         fetchClusters(selectedEvent.id);
         fetchEventStats(selectedEvent.id);
       }
-    } catch (err: any) {
-      alert("Delete photo failed: " + err.message);
+    } catch (err) {
+      alert("Delete photo failed: " + (err instanceof Error ? err.message : ""));
     } finally {
       setDeletingPhotoId(null);
     }
@@ -415,8 +419,8 @@ export default function AdminDashboardPage() {
         fetchClusters(selectedEvent.id);
         fetchEventStats(selectedEvent.id);
       }
-    } catch (err: any) {
-      alert("Batch delete failed: " + err.message);
+    } catch (err) {
+      alert("Batch delete failed: " + (err instanceof Error ? err.message : ""));
     } finally {
       setIsBatchDeleting(false);
     }
@@ -524,8 +528,8 @@ export default function AdminDashboardPage() {
       setSettingsData(res);
       setSettingsSuccessMsg("Event privacy & search configuration saved!");
       setTimeout(() => setSettingsSuccessMsg(""), 3000);
-    } catch (err: any) {
-      alert("Failed to save settings: " + err.message);
+    } catch (err) {
+      alert("Failed to save settings: " + (err instanceof Error ? err.message : ""));
     } finally {
       setSavingSettings(false);
     }
@@ -574,9 +578,9 @@ export default function AdminDashboardPage() {
       fetchEventPhotos(selectedEvent.event_code);
       fetchClusters(selectedEvent.id);
       setUploadMode("photos");
-    } catch (err: any) {
+    } catch (err) {
       console.error("Batch Upload Error:", err);
-      setUploadSuccessMsg(`Upload failure: ${err.message}`);
+      setUploadSuccessMsg(`Upload failure: ${(err instanceof Error ? err.message : "")}`);
     } finally {
       setIsUploading(false);
     }
@@ -643,7 +647,7 @@ export default function AdminDashboardPage() {
                   value={adminPasswordInput}
                   onChange={(e) => setAdminPasswordInput(e.target.value)}
                   placeholder="Enter security passcode"
-                  autoComplete="new-password"
+                  autoComplete="current-password"
                   required
                   className="w-full bg-[#131b2e] border border-white/15 rounded-xl py-3 pl-10 pr-4 text-sm text-white focus:outline-none focus:border-[#c0c1ff] transition-colors"
                 />
@@ -773,7 +777,7 @@ export default function AdminDashboardPage() {
                   type="password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="e.g. 123456 (Leave blank for public)"
+                  required minLength={8} placeholder="At least 8 characters"
                   className="w-full bg-[#131b2e] border border-white/15 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#c0c1ff] transition-colors placeholder:text-[#908fa0]"
                 />
               </div>
@@ -1402,7 +1406,7 @@ export default function AdminDashboardPage() {
                   <div className="mt-3 flex items-start gap-2 text-[11px] text-[#908fa0] bg-[#0b1326]/50 p-2.5 rounded-xl border border-white/5">
                     <Info className="w-4 h-4 text-[#7bd0ff] shrink-0 mt-0.5" />
                     <span>
-                      <strong className="text-[#c0c1ff]">Google Drive Support:</strong> Works with public Drive folder links (set sharing to <em>"Anyone with the link can view"</em>) or authenticated Service Accounts.
+                      <strong className="text-[#c0c1ff]">Google Drive Support:</strong> Share the folder privately with the configured service account. Imported copies count toward storage.
                     </span>
                   </div>
                 </div>
@@ -1669,7 +1673,7 @@ export default function AdminDashboardPage() {
                         <Trash2 className="w-4 h-4 text-[#ffb4ab]" /> Danger Zone: Delete Event
                       </h4>
                       <p className="text-xs text-[#c7c4d7] mt-1 max-w-md">
-                        Permanently delete <strong>"{selectedEvent.title}"</strong> ({selectedEvent.event_code}). All uploaded photos, face vectors, and person albums will be erased immediately.
+                        Permanently delete <strong>&quot;{selectedEvent.title}&quot;</strong> ({selectedEvent.event_code}). All uploaded photos, face vectors, and person albums will be erased immediately.
                       </p>
                     </div>
 

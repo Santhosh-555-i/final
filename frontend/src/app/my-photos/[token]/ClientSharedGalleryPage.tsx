@@ -18,7 +18,7 @@ import confetti from "canvas-confetti";
 export default function ClientSharedGalleryPage() {
   const params = useParams();
   const router = useRouter();
-  const token = (params?.token as string) || "";
+  const token = (typeof window !== "undefined" ? window.location.pathname.split("/")[2] : params?.token as string) || "";
 
   const [galleryData, setGalleryData] = useState<SharedGalleryData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,8 +43,8 @@ export default function ClientSharedGalleryPage() {
             colors: ["#c0c1ff", "#8083ff", "#7bd0ff"],
           });
         }
-      } catch (err: any) {
-        setError(err.message || "This sharing link is invalid or has expired.");
+      } catch (err) {
+        setError((err instanceof Error ? err.message : "") || "This sharing link is invalid or has expired.");
       } finally {
         setLoading(false);
       }
@@ -52,7 +52,7 @@ export default function ClientSharedGalleryPage() {
     if (token) {
       loadSharedPhotos();
     } else {
-      setLoading(false);
+      queueMicrotask(() => setLoading(false));
     }
   }, [token]);
 

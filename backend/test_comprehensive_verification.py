@@ -25,8 +25,8 @@ def test_1_admin_auth():
     client = TestClient(app)
     
     TEST_EMAIL = "admin@example.com"
-    TEST_PASSWORD = "admin123"
-    TEST_SECRET = "test-jwt-secret-comprehensive-32chars"
+    TEST_PASSWORD = __import__("secrets").token_hex(32)
+    TEST_SECRET = __import__("secrets").token_hex(32)
 
     with patch.multiple(
         "app.routers.auth.settings",
